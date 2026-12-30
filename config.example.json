@@ -1,0 +1,50 @@
+{
+  "feishu": {
+    "appId": "cli_your_app_id",
+    "appSecret": "your_app_secret",
+    "domain": "feishu"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 3789
+  },
+  "bot": {
+    "replyInThread": false,
+    "requireMentionInGroup": true,
+    "allowP2P": true,
+    "maxHistoryMessages": 12,
+    "historyTtlMinutes": 120,
+    "timeoutMs": 60000,
+    "allowDmBindCommand": true
+  },
+  "defaultAi": {
+    "type": "openai-compatible",
+    "name": "Default AI",
+    "endpointUrl": "",
+    "apiKey": "",
+    "model": "gpt-4o-mini",
+    "systemPrompt": "You are a helpful AI assistant in a Feishu group chat. Reply concisely and clearly in the user's language.",
+    "temperature": 0.7,
+    "extraHeaders": {},
+    "command": "",
+    "commandArgs": []
+  },
+  "routes": [
+    {
+      "id": "example-colleague-route",
+      "enabled": false,
+      "label": "Example Colleague AI",
+      "matchType": "user",
+      "matchValue": "ou_colleague_open_id_or_chat_id",
+      "ai": {
+        "type": "custom-http",
+        "name": "Colleague Custom AI",
+        "endpointUrl": "https://your-ai-service.example.com/api/chat",
+        "apiKey": "",
+        "model": "",
+        "systemPrompt": "",
+        "extraHeaders": {}
+      }
+    }
+  ]
+}

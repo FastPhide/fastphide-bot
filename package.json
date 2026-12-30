@@ -1,0 +1,22 @@
+{
+  "name": "fastphide-bot",
+  "version": "1.1.0",
+  "description": "FastPhide Feishu WebSocket AI bot with pluggable AI endpoints, Streamable HTTP MCP server, hot-discoverable personas, quiet-window batching, and local attachment analysis.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "bin": {
+    "fastphide-bot": "./bin/fastphide-bot.mjs"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "start:antigravity": "node src/antigravity-adapter.mjs",
+    "check": "node --check src/index.mjs src/config.mjs src/ai-client.mjs src/memory.mjs src/admin-ui.mjs src/antigravity-adapter.mjs src/ack.mjs src/stats.mjs src/attachments.mjs src/wait-next-message.mjs src/reply-job.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.45.0"
+  }
+}

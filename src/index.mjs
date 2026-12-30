@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import * as lark from '@larksuiteoapi/node-sdk';
 import {
   LOCAL_CONFIG_PATH,
@@ -15,11 +16,9 @@ import { collectMessageAttachments } from './attachments.mjs';
 import { ChatMemory, EventDeduplicator } from './memory.mjs';
 import { StatsStore } from './stats.mjs';
 import { startAdminServer } from './admin-ui.mjs';
+import { MessageBatcher } from './batcher.mjs';
+import { applyPersona, listPersonas } from './personas.mjs';
 
-let config = loadConfig();
-const dedup = new EventDeduplicator();
-const memory = new ChatMemory();
-const stats = new StatsStore();
 const logs = [];
 const state = {
   wsReady: false,
@@ -36,10 +35,6 @@ function addLog(level, message) {
   logs.push(entry);
   if (logs.length > 100) logs.shift();
   console.log(`[${entry.time}] [${level}] ${message}`);
-}
-
-function getAdminUrl() {
-  return `http://${config.server.host}:${config.server.port}`;
 }
 
 function extractMessageText(message) {
@@ -87,167 +82,145 @@ function cleanMentions(text, mentions = []) {
   return cleaned.replace(/\s+/g, ' ').trim();
 }
 
-function isBotMentioned(mentions = []) {
-  if (!Array.isArray(mentions) || mentions.length === 0) return false;
-  if (state.botOpenId) {
-    return mentions.some((m) => m?.id?.open_id === state.botOpenId);
-  }
-  return true;
-}
-
-function watchConfigFile() {
-  if (!fs.existsSync(LOCAL_CONFIG_PATH)) return;
-  let debounceTimer = null;
-  fs.watch(LOCAL_CONFIG_PATH, () => {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
-      try {
-        config = loadConfig();
-        addLog('INFO', '检测到 config.local.json 变动，已自动热重载配置');
-      } catch (err) {
-        addLog('ERROR', `热重载配置失败: ${err.message}`);
-      }
-    }, 200);
+export function createMessageProcessor({
+  client, config, state, stats, addLog, personasDir, dataDir, downloadsDir, configPath, generate = generateAiReply,
+}) {
+  const dedup = new EventDeduplicator();
+  const memory = new ChatMemory();
+  const overrides = new Map();
+  const batcher = new MessageBatcher({
+    onBatch: processBatch,
+    onError: () => addLog('ERROR', '合并消息处理失败'),
   });
-}
 
-async function handleSlashCommand(text, ctx) {
-  const parts = text.split(/\s+/).filter(Boolean);
-  const cmd = (parts[0] || '').toLowerCase();
-
-  if (cmd === '/help') {
-    return (
-      `可用指令：\n` +
-      `/stats - 查看机器人调用统计与最近独立会话\n` +
-      `/status - 查看当前生效的 AI 链接配置\n` +
-      `/deep <问题> - 强制用深度思考档 (pro) 回答\n` +
-      `/fast <问题> - 强制用快速响应档 (flash) 回答\n` +
-      `/id - 获取你的 open_id 和当前群 chat_id\n` +
-      `/clear - 清空当前对话上下文记忆\n` +
-      `/bind openai <AI链接> <模型名> [API_KEY] - 私聊绑定个人 OpenAI 兼容 AI\n` +
-      `/bind http <自定义AI接口URL> [API_KEY] - 私聊绑定个人自定义 HTTP AI\n` +
-      `/unbind - 解除个人绑定，恢复默认配置`
-    );
-  }
-
-  if (cmd === '/stats') {
-    return `${stats.formatTextReport()}\n\n详细看板：${getAdminUrl()}`;
-  }
-
-  if (cmd === '/id') {
-    return `你的 open_id: ${ctx.senderOpenId || '(未知)'}\n当前会话 chat_id: ${ctx.chatId || '(未知)'}`;
-  }
-
-  if (cmd === '/clear') {
-    memory.clear(ctx.sessionKey);
-    return '已清空当前会话上下文记忆。';
-  }
-
-  if (cmd === '/status') {
+  function profile(ctx) {
     const resolved = resolveAiProfile(config, ctx);
-    const ai = resolved.ai;
-    return (
-      `当前路由：${resolved.source}\n` +
-      `协议类型：${ai.type}\n` +
-      `AI 链接：${ai.endpointUrl || ai.command || '(未配置)'}\n` +
-      `模型：${ai.model || '(默认)'}\n` +
-      `收到提示模式：${config.bot.ackMode || 'ai'}\n` +
-      `密钥：${maskSecret(ai.apiKey)}\n` +
-      `配置与统计面板：${getAdminUrl()}`
-    );
+    const personaId = overrides.get(ctx.sessionKey) || resolved.ai.personaId;
+    return { ...resolved, ai: applyPersona({ ...resolved.ai, personaId }, personasDir) };
   }
 
-  if (cmd === '/unbind') {
-    if (!ctx.senderOpenId) return '无法识别你的 open_id，解绑失败。';
-    config = removeUserRoute(config, ctx.senderOpenId);
-    addLog('INFO', `用户 ${ctx.senderOpenId} 已解除个人 AI 绑定`);
-    return '已解除你的个人 AI 绑定，现在将使用群默认/全局默认配置。';
+  function getAdminUrl() {
+    return `http://${config.server.host}:${config.server.port}`;
   }
 
-  if (cmd === '/bind') {
-    if (config.bot.allowDmBindCommand === false) {
-      return '管理员未开启私聊绑定功能，请联系管理员在配置面板中设置。';
+  function isBotMentioned(mentions = []) {
+    if (!Array.isArray(mentions) || mentions.length === 0) return false;
+    if (state.botOpenId) {
+      return mentions.some((m) => m?.id?.open_id === state.botOpenId);
     }
-    if (ctx.chatType !== 'p2p') {
-      return '为了防止 API Key 在群里泄露，请私聊机器人发送 /bind 指令进行个人绑定。';
-    }
-    const mode = (parts[1] || '').toLowerCase();
-    const url = parts[2] || '';
-    if (!url || !/^https?:\/\//i.test(url)) {
+    return false;
+  }
+
+  async function handleSlashCommand(text, ctx) {
+    const parts = text.split(/\s+/).filter(Boolean);
+    const cmd = (parts[0] || '').toLowerCase();
+
+    if (cmd === '/help') {
       return (
-        '格式不正确，请使用：\n' +
-        '/bind openai <https://你的AI链接/v1> <模型名> [API_KEY]\n' +
-        '/bind http <https://你的自定义AI接口> [API_KEY]'
+        `可用指令：\n` +
+        `/persona [id|list] - 查看或切换当前会话角色\n` +
+        `/stats - 查看机器人调用统计与最近独立会话\n` +
+        `/status - 查看当前生效的 AI 链接配置\n` +
+        `/deep <问题> - 强制用深度思考档 (pro) 回答\n` +
+        `/fast <问题> - 强制用快速响应档 (flash) 回答\n` +
+        `/id - 获取你的 open_id 和当前群 chat_id\n` +
+        `/clear - 清空当前对话上下文记忆\n` +
+        `/bind openai <AI链接> <模型名> [API_KEY] - 私聊绑定个人 OpenAI 兼容 AI\n` +
+        `/bind http <自定义AI接口URL> [API_KEY] - 私聊绑定个人自定义 HTTP AI\n` +
+        `/unbind - 解除个人绑定，恢复默认配置`
       );
     }
 
-    if (mode === 'openai' || mode === 'openai-compatible') {
-      const model = parts[3] || 'gpt-4o-mini';
-      const apiKey = parts[4] || '';
-      config = upsertUserRoute(config, ctx.senderOpenId, {
-        type: 'openai-compatible',
-        endpointUrl: url,
-        model,
-        apiKey,
-      });
-      addLog('INFO', `用户 ${ctx.senderOpenId} 已绑定个人 OpenAI 链接: ${url} (${model})`);
-      return `个人 OpenAI 兼容 AI 绑定成功！\n链接：${url}\n模型：${model}\n之后你在群里 @机器人 或私聊都会走你自己的 AI。`;
+    if (cmd === '/persona') {
+      const id = parts.slice(1).join(' ');
+      if (!id) return '当前角色：' + (profile(ctx).ai.personaId || '未设置') + '，发送 /persona list 查看可用角色。';
+      const personas = listPersonas(personasDir);
+      if (id === 'list') return personas.map(p => p.id + ' · ' + p.name).join('\n') || '暂无可用角色';
+      if (!personas.some(p => p.id === id)) return '未知角色，请发送 /persona list。';
+      overrides.set(ctx.sessionKey, id);
+      return '已切换当前会话角色：' + id;
     }
 
-    if (mode === 'http' || mode === 'custom-http') {
-      const apiKey = parts[3] || '';
-      config = upsertUserRoute(config, ctx.senderOpenId, {
-        type: 'custom-http',
-        endpointUrl: url,
-        apiKey,
-      });
-      addLog('INFO', `用户 ${ctx.senderOpenId} 已绑定个人 HTTP AI 链接: ${url}`);
-      return `个人自定义 HTTP AI 绑定成功！\n链接：${url}\n之后你在群里 @机器人 或私聊都会转发到你的接口。`;
+    if (cmd === '/stats') {
+      return `${stats.formatTextReport()}\n\n详细看板：${getAdminUrl()}`;
     }
 
-    return '不支持的类型，请用 openai 或 http，例如：/bind openai https://api.deepseek.com/v1 deepseek-chat sk-xxx';
-  }
+    if (cmd === '/id') {
+      return `你的 open_id: ${ctx.senderOpenId || '(未知)'}\n当前会话 chat_id: ${ctx.chatId || '(未知)'}`;
+    }
 
-  return null;
-}
+    if (cmd === '/clear') {
+      memory.clear(ctx.sessionKey);
+      return '已清空当前会话上下文记忆。';
+    }
 
-async function main() {
-  if (!config.feishu.appId || !config.feishu.appSecret) {
-    console.error('缺少飞书 App ID 或 App Secret，请先配置 config.local.json 或环境变量 FEISHU_APP_ID / FEISHU_APP_SECRET');
-    process.exit(1);
-  }
+    if (cmd === '/status') {
+      const resolved = profile(ctx);
+      const ai = resolved.ai;
+      return (
+        `当前路由：${resolved.source}\n` +
+        `角色：${ai.personaId || '未设置'}\n` +
+        `协议类型：${ai.type}\n` +
+        `AI 链接：${ai.endpointUrl || ai.command || '(未配置)'}\n` +
+        `模型：${ai.model || '(默认)'}\n` +
+        `收到提示模式：${config.bot.ackMode || 'ai'}\n` +
+        `密钥：${maskSecret(ai.apiKey)}\n` +
+        `配置与统计面板：${getAdminUrl()}`
+      );
+    }
 
-  const domain = config.feishu.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
-  const client = new lark.Client({
-    appId: config.feishu.appId,
-    appSecret: config.feishu.appSecret,
-    domain,
-  });
+    if (cmd === '/unbind') {
+      if (!ctx.senderOpenId) return '无法识别你的 open_id，解绑失败。';
+      config = removeUserRoute(config, ctx.senderOpenId, configPath);
+      addLog('INFO', `用户 ${ctx.senderOpenId} 已解除个人 AI 绑定`);
+      return '已解除你的个人 AI 绑定，现在将使用群默认/全局默认配置。';
+    }
 
-  startAdminServer({
-    getConfig: () => config,
-    updateConfig: (next) => {
-      config = saveConfig(next);
-      return config;
-    },
-    getStatus: () => ({ ...state }),
-    getLogs: () => [...logs],
-    getStats: () => stats.getSummary(),
-    addLog,
-  });
+    if (cmd === '/bind') {
+      if (config.bot.allowDmBindCommand === false) {
+        return '管理员未开启私聊绑定功能，请联系管理员在配置面板中设置。';
+      }
+      if (ctx.chatType !== 'p2p') {
+        return '为了防止 API Key 在群里泄露，请私聊机器人发送 /bind 指令进行个人绑定。';
+      }
+      const mode = (parts[1] || '').toLowerCase();
+      const url = parts[2] || '';
+      if (!url || !/^https?:\/\//i.test(url)) {
+        return (
+          '格式不正确，请使用：\n' +
+          '/bind openai <https://你的AI链接/v1> <模型名> [API_KEY]\n' +
+          '/bind http <https://你的自定义AI接口> [API_KEY]'
+        );
+      }
 
-  watchConfigFile();
+      if (mode === 'openai' || mode === 'openai-compatible') {
+        const model = parts[3] || 'gpt-4o-mini';
+        const apiKey = parts[4] || '';
+        config = upsertUserRoute(config, ctx.senderOpenId, {
+          type: 'openai-compatible',
+          endpointUrl: url,
+          model,
+          apiKey,
+        }, undefined, configPath);
+        addLog('INFO', `用户 ${ctx.senderOpenId} 已绑定个人 OpenAI 链接`);
+        return `个人 OpenAI 兼容 AI 绑定成功！\n链接：${url}\n模型：${model}\n之后你在群里 @机器人 或私聊都会走你自己的 AI。`;
+      }
 
-  try {
-    const botRes = await client.request({
-      method: 'GET',
-      url: '/open-apis/bot/v3/info',
-    });
-    state.botOpenId = botRes?.bot?.open_id || '';
-    state.botName = botRes?.bot?.app_name || '';
-    addLog('INFO', `已获取机器人信息: name=${state.botName || '机器人'}, open_id=${state.botOpenId || '(未知)'}`);
-  } catch (err) {
-    addLog('WARN', `获取机器人 open_id 失败（不影响接收消息）: ${err.message}`);
+      if (mode === 'http' || mode === 'custom-http') {
+        const apiKey = parts[3] || '';
+        config = upsertUserRoute(config, ctx.senderOpenId, {
+          type: 'custom-http',
+          endpointUrl: url,
+          apiKey,
+        }, undefined, configPath);
+        addLog('INFO', `用户 ${ctx.senderOpenId} 已绑定个人 HTTP AI 链接`);
+        return `个人自定义 HTTP AI 绑定成功！\n链接：${url}\n之后你在群里 @机器人 或私聊都会转发到你的接口。`;
+      }
+
+      return '不支持的类型，请用 openai 或 http，例如：/bind openai <AI链接> <模型名> [API_KEY]';
+    }
+
+    return null;
   }
 
   async function replyFeishuMessage(messageId, text) {
@@ -260,6 +233,7 @@ async function main() {
         reply_in_thread: Boolean(config.bot.replyInThread),
       },
     });
+    if (res?.code) throw new Error('Feishu reply failed');
     return res?.data?.message_id || '';
   }
 
@@ -267,16 +241,17 @@ async function main() {
     const safeText = String(text || '').slice(0, 15000);
     if (placeholderMessageId) {
       try {
-        await client.im.v1.message.update({
+        const updated = await client.im.v1.message.update({
           path: { message_id: placeholderMessageId },
           data: {
             msg_type: 'text',
             content: JSON.stringify({ text: safeText }),
           },
         });
+        if (updated?.code) throw new Error('Feishu update failed');
         return;
-      } catch (err) {
-        addLog('WARN', `原地更新占位消息失败，改用新回复发送: ${err.message}`);
+      } catch {
+        addLog('WARN', `原地更新占位消息失败，改用新回复发送`);
       }
     }
     await replyFeishuMessage(originalMessageId, safeText);
@@ -323,27 +298,45 @@ async function main() {
       modelOverride = 'flash';
       cleanText = cleanText.replace(/^\/fast\s+/i, '').trim();
     } else if (cleanText.startsWith('/')) {
-      addLog('INFO', `收到指令 [${chatType}] chat=${chatId} user=${senderOpenId}: ${cleanText.slice(0, 120)}`);
+      batcher.flush(chatId);
       try {
         const commandReply = await handleSlashCommand(cleanText, ctx);
         if (commandReply !== null) {
           await replyFeishuMessage(message.message_id, commandReply);
-          addLog('INFO', `已回复指令 [${cleanText.split(/\s+/)[0]}]`);
+          addLog('INFO', '已回复指令');
           return;
         }
-      } catch (err) {
-        addLog('ERROR', `指令处理失败: ${err.message}`);
+      } catch {
+        addLog('ERROR', `指令处理失败`);
         return;
       }
     }
 
-    const { attachments, quotedText } = await collectMessageAttachments({
-      client,
-      message,
-      cleanText,
-      addLog,
-    });
+    cleanText = cleanText.replace(/fp_[\w-]{43}/g, '[已隐藏]');
+    return batcher.push({ ...ctx, message, modelOverride, text: cleanText }, config.bot);
+  }
 
+  async function processBatch(ctx) {
+    const { chatType, chatId, senderOpenId, sessionKey, message, modelOverride, items } = ctx;
+    const resolved = profile(ctx);
+    const attachments = [];
+    const quotes = new Set();
+    let oversized = false;
+    for (const item of items) {
+      const collected = await collectMessageAttachments({
+        client, message: item.message, cleanText: item.text, addLog, dataDir, downloadsDir,
+      });
+      if (collected.quotedText) quotes.add(collected.quotedText);
+      oversized ||= collected.oversized;
+      for (const file of collected.attachments) {
+        if (!attachments.some(a => a.sha256 === file.sha256)) attachments.push(file);
+      }
+    }
+    const quotedText = [...quotes].join('\n');
+    let cleanText = ctx.text;
+    if (oversized) {
+      await replyFeishuMessage(message.message_id, '已跳过超过 32 MiB 的附件，请压缩或拆分后重发。');
+    }
     if (!cleanText && attachments.length === 0) return;
     if (!cleanText && attachments.length > 0) {
       cleanText = '请读取并分析我发来的附件内容。';
@@ -351,10 +344,9 @@ async function main() {
 
     addLog(
       'INFO',
-      `收到消息 [${chatType}] chat=${chatId} user=${senderOpenId} attachments=${attachments.length}: ${cleanText.slice(0, 120)}`
+      `收到消息 [${chatType}] chat=${chatId} user=${senderOpenId} attachments=${attachments.length}`
     );
 
-    const resolved = resolveAiProfile(config, ctx);
     const startedAt = Date.now();
     let placeholderMessageId = '';
 
@@ -370,17 +362,17 @@ async function main() {
         }
         if (ackText) {
           placeholderMessageId = await replyFeishuMessage(message.message_id, ackText);
-          addLog('INFO', `已发收到提示: ${ackText}`);
+          addLog('INFO', `已发收到提示`);
         }
-      } catch (ackErr) {
-        addLog('WARN', `发送收到提示失败（继续正常处理）: ${ackErr.message}`);
+      } catch {
+        addLog('WARN', `发送收到提示失败（继续正常处理）`);
       }
     }
 
     try {
       const history = memory.getHistory(sessionKey, config.bot.historyTtlMinutes);
 
-      const { reply: replyText, meta } = await generateAiReply(
+      const { reply: replyText, meta } = await generate(
         resolved.ai,
         {
           message: cleanText,
@@ -420,11 +412,8 @@ async function main() {
         outputTokens: meta?.outputTokens || 0,
       });
 
-      addLog(
-        'INFO',
-        `已回复 [${resolved.source}] (${(latencyMs / 1000).toFixed(1)}s${meta?.conversationId ? `, conv=${meta.conversationId.slice(0, 8)}` : ''}) -> ${replyText.slice(0, 120)}`
-      );
-    } catch (err) {
+      addLog('INFO', `已回复 (${(latencyMs / 1000).toFixed(1)}s)`);
+    } catch {
       const latencyMs = Date.now() - startedAt;
       stats.record({
         ok: false,
@@ -436,26 +425,81 @@ async function main() {
         model: modelOverride || resolved.ai.model || '',
         conversationId: '',
         latencyMs,
-        error: err.message,
+        error: '消息处理失败',
       });
-      addLog('ERROR', `处理消息失败: ${err.message}`);
+      addLog('ERROR', `处理消息失败`);
       try {
         await updateOrReplyFeishuMessage(
           placeholderMessageId,
           message.message_id,
-          `抱歉，调用 AI 接口失败：${err.message}\n你可以检查配置面板 (${getAdminUrl()}) 或发送 /status 查看当前绑定。`
+          `抱歉，调用 AI 接口失败。\n你可以检查配置面板 (${getAdminUrl()}) 或发送 /status 查看当前绑定。`
         );
-      } catch (replyErr) {
-        addLog('ERROR', `回复错误提示也失败: ${replyErr.message}`);
+      } catch {
+        addLog('ERROR', `回复错误提示也失败`);
       }
     }
+  }
+
+  return {
+    processIncomingMessage, batcher, replyFeishuMessage,
+    getConfig: () => config,
+    setConfig: next => (config = next),
+  };
+}
+
+export async function main() {
+  const config = loadConfig();
+  const stats = new StatsStore();
+  if (!config.feishu.appId || !config.feishu.appSecret) {
+    console.error('缺少飞书 App ID 或 App Secret，请先配置 config.local.json 或环境变量 FEISHU_APP_ID / FEISHU_APP_SECRET');
+    process.exit(1);
+  }
+
+  const domain = config.feishu.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
+  const client = new lark.Client({
+    appId: config.feishu.appId,
+    appSecret: config.feishu.appSecret,
+    domain,
+    loggerLevel: lark.LoggerLevel.fatal,
+  });
+  const processor = createMessageProcessor({ client, config, stats, state, addLog });
+  const { processIncomingMessage, batcher, replyFeishuMessage, getConfig, setConfig } = processor;
+
+  await startAdminServer({
+    getConfig, batcher, replyFeishuMessage,
+    updateConfig: next => setConfig(saveConfig(next)),
+    getStatus: () => ({ ...state }),
+    getLogs: () => [...logs],
+    getStats: () => stats.getSummary(),
+    addLog,
+  });
+
+  fs.watchFile(LOCAL_CONFIG_PATH, { interval: 500 }, () => {
+    try {
+      setConfig(loadConfig());
+      addLog('INFO', '已自动热重载配置');
+    } catch {
+      addLog('ERROR', '热重载配置失败');
+    }
+  });
+
+  try {
+    const botRes = await client.request({
+      method: 'GET',
+      url: '/open-apis/bot/v3/info',
+    });
+    state.botOpenId = botRes?.bot?.open_id || '';
+    state.botName = botRes?.bot?.app_name || '';
+    addLog('INFO', `已获取机器人信息: name=${state.botName || '机器人'}, open_id=${state.botOpenId || '(未知)'}`);
+  } catch {
+    addLog('WARN', `获取机器人 open_id 失败，要求 @ 的群聊将暂不响应`);
   }
 
   const eventDispatcher = new lark.EventDispatcher({}).register({
     'im.message.receive_v1': async (data) => {
       // Return immediately so Feishu does not time out and retry the event.
-      processIncomingMessage(data).catch((err) => {
-        addLog('ERROR', `未捕获的消息处理异常: ${err.message}`);
+      processIncomingMessage(data).catch(() => {
+        addLog('ERROR', `未捕获的消息处理异常`);
       });
     },
   });
@@ -464,7 +508,7 @@ async function main() {
     appId: config.feishu.appId,
     appSecret: config.feishu.appSecret,
     domain,
-    loggerLevel: lark.LoggerLevel.info,
+    loggerLevel: lark.LoggerLevel.fatal,
   });
 
   addLog('INFO', '正在建立飞书 WebSocket 长连接...');
@@ -473,7 +517,9 @@ async function main() {
   addLog('INFO', '飞书 WebSocket 长连接已建立，持续监控 @机器人 消息中');
 }
 
-main().catch((err) => {
-  console.error('启动失败:', err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    console.error('启动失败，请检查飞书配置和监听地址');
+    process.exit(1);
+  });
+}

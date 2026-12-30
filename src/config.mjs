@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
+export const DATA_DIR = path.resolve(process.env.FASTPHIDE_DATA_DIR || path.join(ROOT_DIR, 'data'));
 export const LOCAL_CONFIG_PATH = path.join(ROOT_DIR, 'config.local.json');
 export const EXAMPLE_CONFIG_PATH = path.join(ROOT_DIR, 'config.example.json');
 
@@ -18,6 +19,8 @@ const DEFAULTS = {
     port: 3789,
   },
   bot: {
+    quietWindowMs: 1500,
+    maxCollectMs: 6000,
     replyInThread: false,
     requireMentionInGroup: true,
     allowP2P: true,
@@ -36,6 +39,7 @@ const DEFAULTS = {
     ],
   },
   defaultAi: {
+    personaId: 'default',
     type: 'openai-compatible',
     name: 'Default AI',
     endpointUrl: '',
@@ -50,11 +54,17 @@ const DEFAULTS = {
   routes: [],
 };
 
-function mergeConfig(raw = {}) {
+export function mergeConfig(raw = {}) {
+  const bot = { ...DEFAULTS.bot, ...(raw.bot || {}) };
+  for (const field of ['quietWindowMs', 'maxCollectMs']) {
+    if (!Number.isInteger(bot[field]) || bot[field] < 0 || bot[field] > 2147483647) {
+      throw new RangeError('Invalid bot.' + field);
+    }
+  }
   return {
     feishu: { ...DEFAULTS.feishu, ...(raw.feishu || {}) },
     server: { ...DEFAULTS.server, ...(raw.server || {}) },
-    bot: { ...DEFAULTS.bot, ...(raw.bot || {}) },
+    bot,
     defaultAi: {
       ...DEFAULTS.defaultAi,
       ...(raw.defaultAi || {}),
@@ -111,11 +121,11 @@ export function loadConfig() {
   return applyEnvOverrides(mergeConfig(parsed));
 }
 
-export function saveConfig(nextConfig) {
+export function saveConfig(nextConfig, filePath = LOCAL_CONFIG_PATH) {
   const normalized = mergeConfig(nextConfig);
-  const tmpPath = `${LOCAL_CONFIG_PATH}.tmp`;
+  const tmpPath = `${filePath}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, LOCAL_CONFIG_PATH);
+  fs.renameSync(tmpPath, filePath);
   return normalized;
 }
 
@@ -162,7 +172,7 @@ export function maskSecret(value) {
   return `${str.slice(0, 4)}...${str.slice(-4)}`;
 }
 
-export function upsertUserRoute(config, senderOpenId, aiPatch, label) {
+export function upsertUserRoute(config, senderOpenId, aiPatch, label, filePath) {
   const routes = [...(config.routes || [])];
   const existingIdx = routes.findIndex(
     (r) => r.matchType === 'user' && r.matchValue === senderOpenId
@@ -184,12 +194,12 @@ export function upsertUserRoute(config, senderOpenId, aiPatch, label) {
   } else {
     routes.push(nextRoute);
   }
-  return saveConfig({ ...config, routes });
+  return saveConfig({ ...config, routes }, filePath);
 }
 
-export function removeUserRoute(config, senderOpenId) {
+export function removeUserRoute(config, senderOpenId, filePath) {
   const routes = (config.routes || []).filter(
     (r) => !(r.matchType === 'user' && r.matchValue === senderOpenId)
   );
-  return saveConfig({ ...config, routes });
+  return saveConfig({ ...config, routes }, filePath);
 }

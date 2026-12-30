@@ -10,8 +10,8 @@
   "scripts": {
     "start": "node src/index.mjs",
     "start:antigravity": "node src/antigravity-adapter.mjs",
-    "check": "node --check src/index.mjs src/config.mjs src/ai-client.mjs src/memory.mjs src/admin-ui.mjs src/antigravity-adapter.mjs src/ack.mjs src/stats.mjs src/attachments.mjs src/wait-next-message.mjs src/reply-job.mjs",
-    "test": "node --test test/*.test.mjs"
+    "check": "node bin/fastphide-bot.mjs check",
+    "test": "node --input-type=module -e \"import { readdirSync } from 'node:fs'; for (const file of readdirSync('test')) if (file.endsWith('.test.mjs')) await import('./test/' + file)\""
   },
   "engines": {
     "node": ">=20.0.0"

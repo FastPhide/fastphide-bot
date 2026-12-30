@@ -213,6 +213,8 @@ async function callLocalCommand(ai, context, timeoutMs) {
         ...process.env,
         FEISHU_MESSAGE_JSON: JSON.stringify({
           message: context.message,
+          personaId: ai.personaId || '',
+          systemPrompt: ai.systemPrompt || '',
           chatId: context.chatId || '',
           chatType: context.chatType || '',
           senderOpenId: context.senderOpenId || '',

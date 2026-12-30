@@ -1,41 +1,19 @@
 import http from 'node:http';
 import { generateAiReply } from './ai-client.mjs';
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let raw = '';
-    req.on('data', (chunk) => {
-      raw += chunk.toString('utf8');
-      if (raw.length > 2 * 1024 * 1024) {
-        reject(new Error('Request body too large'));
-      }
-    });
-    req.on('end', () => {
-      try {
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        reject(new Error('Invalid JSON payload'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
-function sendJson(res, status, data) {
-  const body = JSON.stringify(data, null, 2);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-  });
-  res.end(body);
-}
+import { once } from 'node:events';
+import { listArtifacts } from './attachments.mjs';
+import { MessageBatcher } from './batcher.mjs';
+import { McpTokenStore } from './mcp-auth.mjs';
+import { createMcpHandler, readJsonBody, sendJson } from './mcp-server.mjs';
+import { applyPersona, listPersonas } from './personas.mjs';
 
 const HTML_PAGE = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Feishu AI Bridge 配置与统计面板</title>
+  <title>FastPhide 飞书机器人控制台</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -73,7 +51,8 @@ const HTML_PAGE = `<!doctype html>
       border-radius: 12px; padding: 18px; margin-bottom: 18px;
     }
     .card h2 { margin: 0 0 12px; font-size: 16px; color: var(--accent); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .grid > * { min-width: 0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
     .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
     .kpi {
       background: #0f172a; border: 1px solid var(--border);
@@ -115,13 +94,29 @@ const HTML_PAGE = `<!doctype html>
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
     code { font-family: Consolas, monospace; font-size: 12px; color: #7dd3fc; }
+    .scroll { overflow: auto; max-height: 320px; margin-top: 12px; }
+    .scroll th { position: sticky; top: 0; background: var(--card); white-space: nowrap; }
+    td, .hint, .status-msg, .logs { overflow-wrap: anywhere; }
+    .actions { white-space: nowrap; }
+    .actions button { padding: 6px 10px; margin-right: 6px; }
+    button:disabled { opacity: .6; cursor: wait; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #snippet { font: 12px/1.5 Consolas, monospace; min-height: 11em; margin-top: 8px; }
+    #issued { margin-top: 16px; }
+    @media (max-width: 520px) {
+      .wrap { padding: 14px 10px; }
+      .card { padding: 12px; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); overflow-wrap: anywhere; }
+      .scroll table { min-width: 600px; }
+      .actions button { min-height: 40px; }
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <div>
-        <h1>Feishu AI Bridge 配置与统计面板</h1>
+        <h1>FastPhide 飞书机器人控制台</h1>
         <div class="hint" id="botMeta">加载中...</div>
       </div>
       <div class="badge"><span class="dot off" id="wsDot"></span><span id="wsText">连接中</span></div>
@@ -179,6 +174,18 @@ const HTML_PAGE = `<!doctype html>
           <input id="aiKey" type="password" placeholder="sk-..." />
         </div>
         <div>
+          <label for="personaId">默认角色 (Persona)</label>
+          <select id="personaId"></select>
+        </div>
+        <div>
+          <label for="quietWindowMs">合并等待时间 (毫秒，0 立即发送)</label>
+          <input type="number" id="quietWindowMs" min="0" />
+        </div>
+        <div>
+          <label for="maxCollectMs">最长收集时间 (毫秒)</label>
+          <input type="number" id="maxCollectMs" min="0" />
+        </div>
+        <div>
           <label>收到过渡提示模式</label>
           <select id="ackMode">
             <option value="ai">模型自由发挥（超时自动兜底到多样预设）</option>
@@ -234,7 +241,41 @@ const HTML_PAGE = `<!doctype html>
     </div>
 
     <div class="card">
-      <h2>4. 实时日志</h2>
+      <h2>4. MCP 访问令牌</h2>
+      <div class="grid">
+        <div><label for="tokenName">客户端名称</label><input id="tokenName" maxlength="100" placeholder="例如：本地助手" /></div>
+        <div><label for="allowedChats">允许的 chat_id（逗号分隔，留空允许全部）</label><input id="allowedChats" placeholder="oc_..." /></div>
+      </div>
+      <div class="row" id="scopes">
+        <label class="check-inline"><input type="checkbox" checked value="read" /> 读取消息和角色</label>
+        <label class="check-inline"><input type="checkbox" value="reply" /> 回复消息</label>
+        <label class="check-inline"><input type="checkbox" value="download" /> 查看附件</label>
+        <label class="check-inline"><input type="checkbox" value="stats" /> 查看统计</label>
+        <button id="issueToken">创建令牌</button>
+      </div>
+      <div id="issued" hidden>
+        <label for="snippet">连接配置只显示一次，请妥善保管令牌。</label>
+        <textarea id="snippet" autocomplete="off" spellcheck="false" readonly></textarea>
+        <div class="row"><button id="copySnippet">复制连接配置</button><button id="dismiss" class="secondary">清除并关闭</button></div>
+      </div>
+      <div id="tokenStatus" class="status-msg" role="status"></div>
+      <div class="scroll"><table>
+        <thead><tr><th>名称</th><th>权限</th><th>允许的会话</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="tokensBody"></tbody>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <h2>5. 已下载附件</h2>
+      <div class="hint">最近 50 条记录 · 单个附件最大 32 MiB · 相同内容共用本地文件</div>
+      <div class="scroll"><table>
+        <thead><tr><th>文件名 / 本地路径</th><th>会话</th><th>大小</th><th>SHA-256</th><th>下载时间</th></tr></thead>
+        <tbody id="artifactsBody"></tbody>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <h2>6. 实时日志</h2>
       <div class="row" style="margin-top:0; margin-bottom:10px;">
         <button class="secondary" id="refreshLogsBtn">刷新日志与统计</button>
       </div>
@@ -244,6 +285,101 @@ const HTML_PAGE = `<!doctype html>
 
   <script>
     let currentConfig = null;
+    let personas = [];
+    const byId = id => document.getElementById(id);
+
+    function personaOptions(id = 'default') {
+      const choices = personas.slice();
+      if (!choices.some(p => p.id === id)) choices.push({ id, name: '角色文件缺失' });
+      return choices.map(p => '<option value="' + esc(p.id) + '"' +
+        (id === p.id ? ' selected' : '') + '>' + esc(p.name) + ' · ' + esc(p.id) + '</option>').join('');
+    }
+
+    async function api(path, body) {
+      const response = await fetch(path, body === undefined ? {} : {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '请求失败');
+      return data;
+    }
+
+    function tokenStatus(text, failed = false) {
+      byId('tokenStatus').textContent = text;
+      byId('tokenStatus').className = 'status-msg ' + (failed ? 'err' : 'ok');
+    }
+
+    async function refreshTokens() {
+      const { tokens } = await api('/api/mcp-tokens');
+      byId('tokensBody').innerHTML = tokens.map(t => {
+        const actions = t.revokedAt ? '' : '<button class="secondary" data-action="toggle">' +
+          (t.enabled ? '停用' : '启用') + '</button><button class="danger" data-action="revoke">撤销</button>';
+        return '<tr data-id="' + esc(t.id) + '"><td>' + esc(t.name) + '</td><td>' +
+          esc(t.scopes.join(' · ')) + '</td><td>' + esc(t.allowedChatIds.join(', ') || '全部') +
+          '</td><td>' + (t.revokedAt ? '已撤销' : t.enabled ? '启用中' : '已停用') +
+          '</td><td class="actions">' + actions + '</td></tr>';
+      }).join('') || '<tr><td colspan="5">暂无令牌</td></tr>';
+    }
+
+    function dismissSnippet() {
+      byId('issued').hidden = true;
+      byId('snippet').value = '';
+      byId('issueToken').disabled = false;
+    }
+    byId('dismiss').onclick = dismissSnippet;
+    window.addEventListener('pagehide', dismissSnippet);
+    byId('issueToken').onclick = async () => {
+      byId('issueToken').disabled = true;
+      try {
+        const scopes = Array.from(document.querySelectorAll('#scopes input:checked'), box => box.value);
+        const allowedChatIds = byId('allowedChats').value.split(/[,，\\s]+/).filter(Boolean);
+        const data = await api('/api/mcp-tokens', { name: byId('tokenName').value.trim() || 'MCP', scopes, allowedChatIds });
+        byId('snippet').value = JSON.stringify({ mcpServers: { fastphide: {
+          url: location.origin + '/mcp', headers: { Authorization: 'Bearer ' + data.token },
+        } } }, null, 2);
+        byId('issued').hidden = false;
+        tokenStatus('令牌已创建');
+        await refreshTokens();
+      } catch (err) {
+        byId('issueToken').disabled = !byId('issued').hidden;
+        tokenStatus(err.message, true);
+      }
+    };
+    byId('copySnippet').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(byId('snippet').value);
+        tokenStatus('连接配置已复制');
+      } catch {
+        byId('snippet').select();
+        tokenStatus('请手动复制选中的连接配置', true);
+      }
+    };
+    byId('tokensBody').onclick = async event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      const action = button.dataset.action;
+      if (action === 'revoke' && !confirm('永久撤销这个令牌？此操作无法恢复。')) return;
+      button.disabled = true;
+      try {
+        await api('/api/mcp-tokens/' + button.closest('tr').dataset.id + '/' + action, {});
+        dismissSnippet();
+        tokenStatus('令牌状态已更新');
+        await refreshTokens();
+      } catch (err) {
+        tokenStatus(err.message, true);
+        button.disabled = false;
+      }
+    };
+
+    async function refreshArtifacts() {
+      const { artifacts } = await api('/api/artifacts');
+      byId('artifactsBody').innerHTML = artifacts.map(a =>
+        '<tr><td>' + esc(a.fileName) + '<br><span class="hint">' + esc(a.localPath) +
+        '</span></td><td>' + esc(a.chatId) + '</td><td>' + Number(a.sizeBytes).toLocaleString() +
+        ' B</td><td><code title="' + esc(a.sha256) + '">' + esc(a.sha256.slice(0, 12)) +
+        '…</code></td><td>' + esc(new Date(a.downloadedAt).toLocaleString('zh-CN')) + '</td></tr>'
+      ).join('') || '<tr><td colspan="5">暂无下载记录</td></tr>';
+    }
 
     function esc(v) {
       return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
@@ -313,6 +449,8 @@ const HTML_PAGE = `<!doctype html>
             <div><label>AI 接口链接</label><input data-field="ai.endpointUrl" value="\${esc(r.ai?.endpointUrl)}" /></div>
             <div><label>Model</label><input data-field="ai.model" value="\${esc(r.ai?.model)}" /></div>
             <div><label>API Key (可选)</label><input data-field="ai.apiKey" type="password" value="\${esc(r.ai?.apiKey)}" /></div>
+            <div><label>角色 (Persona)<select data-field="ai.personaId">\${personaOptions(r.ai?.personaId)}</select></label></div>
+            <div><label>本地命令<input data-field="ai.command" value="\${esc(r.ai?.command)}" /></label></div>
             <div><label>System Prompt (可选)</label><input data-field="ai.systemPrompt" value="\${esc(r.ai?.systemPrompt)}" /></div>
           </div>
           <div class="row">
@@ -334,15 +472,15 @@ const HTML_PAGE = `<!doctype html>
           matchType: get('matchType').value,
           matchValue: get('matchValue').value.trim(),
           ai: {
+            ...currentConfig.routes[idx].ai,
             type: get('ai.type').value,
+            personaId: get('ai.personaId').value,
             name: get('label').value.trim() || 'Custom AI',
             endpointUrl: get('ai.endpointUrl').value.trim(),
             model: get('ai.model').value.trim(),
             apiKey: get('ai.apiKey').value.trim(),
             systemPrompt: get('ai.systemPrompt').value.trim(),
-            extraHeaders: {},
-            command: '',
-            commandArgs: [],
+            command: get('ai.command').value.trim(),
           },
         };
       });
@@ -381,6 +519,8 @@ const HTML_PAGE = `<!doctype html>
         ...currentConfig,
         bot: {
           ...currentConfig.bot,
+          quietWindowMs: Number(byId('quietWindowMs').value),
+          maxCollectMs: Number(byId('maxCollectMs').value),
           requireMentionInGroup: document.getElementById('requireMention').checked,
           allowP2P: document.getElementById('allowP2P').checked,
           replyInThread: document.getElementById('replyInThread').checked,
@@ -391,6 +531,7 @@ const HTML_PAGE = `<!doctype html>
         },
         defaultAi: {
           ...currentConfig.defaultAi,
+          personaId: byId('personaId').value,
           type: document.getElementById('aiType').value,
           name: document.getElementById('aiName').value.trim() || 'Default AI',
           endpointUrl: document.getElementById('aiUrl').value.trim(),
@@ -409,6 +550,10 @@ const HTML_PAGE = `<!doctype html>
       const data = await res.json();
       currentConfig = data.config;
       const ai = currentConfig.defaultAi || {};
+      personas = (await api('/api/personas')).personas;
+      byId('personaId').innerHTML = personaOptions(ai.personaId);
+      byId('quietWindowMs').value = currentConfig.bot?.quietWindowMs ?? 1500;
+      byId('maxCollectMs').value = currentConfig.bot?.maxCollectMs ?? 6000;
       document.getElementById('aiType').value = ai.type || 'openai-compatible';
       document.getElementById('aiName').value = ai.name || '';
       document.getElementById('aiUrl').value = ai.endpointUrl || '';
@@ -498,18 +643,53 @@ const HTML_PAGE = `<!doctype html>
     }
 
     document.getElementById('refreshLogsBtn').onclick = refreshLive;
-    loadState();
+    loadState().catch(err => { byId('botMeta').textContent = '加载配置失败 ' + err.message; });
+    refreshTokens().catch(err => tokenStatus(err.message, true));
+    refreshArtifacts().catch(() => { byId('artifactsBody').innerHTML = '<tr><td colspan="5">无法加载附件</td></tr>'; });
+    setInterval(() => refreshArtifacts().catch(() => {}), 15000);
     setInterval(() => refreshLive().catch(() => {}), 5000);
   </script>
 </body>
 </html>`;
 
-export function startAdminServer({ getConfig, updateConfig, getStatus, getLogs, getStats, addLog }) {
-  const { host, port } = getConfig().server;
-
+export async function startAdminServer({
+  getConfig, updateConfig, getStatus = () => ({}), getLogs = () => [], getStats = () => ({}),
+  addLog = () => {}, host = getConfig().server.host, port = getConfig().server.port,
+  dataDir, personasDir, tokens = new McpTokenStore(dataDir), batcher = new MessageBatcher(),
+  replyFeishuMessage, testAi = generateAiReply,
+}) {
+  const handleMcp = createMcpHandler({ tokens, batcher, replyFeishuMessage, getStats, dataDir, personasDir });
   const server = http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url || '/', `http://${host}:${port}`);
+      const url = new URL(req.url, 'http://localhost');
+      const authority = req.headers.host;
+      const origin = req.headers.origin;
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+      const localHosts = ['localhost', '127.0.0.1', '[::1]', host, req.socket.localAddress];
+      if ((origin && origin !== 'http://' + authority) ||
+          (local && !localHosts.includes(new URL('http://' + authority).hostname))) {
+        return sendJson(res, 403, { error: 'Invalid origin or host' });
+      }
+      if (url.pathname === '/mcp') return await handleMcp(req, res);
+      // The admin API can issue unrestricted tokens and configure local commands.
+      if (!local) return sendJson(res, 403, { error: 'Local administration only' });
+
+      if (req.method === 'GET' && url.pathname === '/api/personas') {
+        return sendJson(res, 200, { personas: listPersonas(personasDir) });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/artifacts') {
+        const chatId = url.searchParams.get('chatId');
+        const limit = Number(url.searchParams.get('limit') ?? 50);
+        return sendJson(res, 200, { artifacts: listArtifacts({ chatId, limit, dataDir }) });
+      }
+      if (url.pathname === '/api/mcp-tokens') {
+        if (req.method === 'GET') return sendJson(res, 200, { tokens: tokens.list() });
+        if (req.method === 'POST') return sendJson(res, 201, tokens.create(await readJsonBody(req)));
+      }
+      const action = url.pathname.match(/^\/api\/mcp-tokens\/([^/]+)\/(toggle|revoke)$/);
+      if (req.method === 'POST' && action) {
+        return sendJson(res, 200, tokens[action[2]](action[1]));
+      }
 
       if (req.method === 'GET' && url.pathname === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -540,7 +720,7 @@ export function startAdminServer({ getConfig, updateConfig, getStatus, getLogs, 
       if (req.method === 'POST' && url.pathname === '/api/config') {
         const body = await readJsonBody(req);
         const saved = updateConfig(body);
-        addLog('INFO', `配置已更新 (defaultAi=${saved.defaultAi.type} ${saved.defaultAi.endpointUrl || '(未配置)'}, ackMode=${saved.bot.ackMode}, routes=${saved.routes.length})`);
+        addLog('INFO', `配置已更新 (defaultAi=${saved.defaultAi.type}, ackMode=${saved.bot.ackMode}, routes=${saved.routes.length})`);
         sendJson(res, 200, { ok: true, config: saved });
         return;
       }
@@ -548,10 +728,10 @@ export function startAdminServer({ getConfig, updateConfig, getStatus, getLogs, 
       if (req.method === 'POST' && url.pathname === '/api/test-ai') {
         const body = await readJsonBody(req);
         const started = Date.now();
-        const result = await generateAiReply(
-          body.ai,
+        const result = await testAi(
+          applyPersona(body.ai, personasDir),
           { message: '请用一句话确认你已连通飞书机器人并启用了深度思考模式。', history: [] },
-          { timeoutMs: getConfig().bot.timeoutMs, adminUrl: `http://${host}:${port}` }
+          { timeoutMs: getConfig().bot.timeoutMs, adminUrl: 'http://' + authority }
         );
         sendJson(res, 200, {
           ok: true,
@@ -564,13 +744,17 @@ export function startAdminServer({ getConfig, updateConfig, getStatus, getLogs, 
 
       sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
-      sendJson(res, 400, { error: err?.message || String(err) });
+      if (!res.headersSent && !res.destroyed) {
+        const safe = /^(Invalid (scopes|allowedChatIds|token name|bot\.)|Token revoked|Unknown token ID)/.test(err.message);
+        sendJson(res, 400, { error: safe ? err.message : '请求失败，请检查参数和服务配置' });
+      }
     }
   });
 
-  server.listen(port, host, () => {
-    addLog('INFO', `配置与统计面板已启动: http://${host}:${port}`);
-  });
-
-  return server;
+  server.listen(port, host);
+  await once(server, 'listening');
+  const address = server.address();
+  const url = 'http://' + (address.family === 'IPv6' ? '[' + address.address + ']' : address.address) + ':' + address.port;
+  addLog('INFO', '配置与统计面板已启动 ' + url);
+  return { server, address, url };
 }

@@ -9,6 +9,8 @@
     "port": 3789
   },
   "bot": {
+    "quietWindowMs": 1500,
+    "maxCollectMs": 6000,
     "replyInThread": false,
     "requireMentionInGroup": true,
     "allowP2P": true,
@@ -18,6 +20,7 @@
     "allowDmBindCommand": true
   },
   "defaultAi": {
+    "personaId": "default",
     "type": "openai-compatible",
     "name": "Default AI",
     "endpointUrl": "",
@@ -37,6 +40,7 @@
       "matchType": "user",
       "matchValue": "ou_colleague_open_id_or_chat_id",
       "ai": {
+        "personaId": "analyst",
         "type": "custom-http",
         "name": "Colleague Custom AI",
         "endpointUrl": "https://your-ai-service.example.com/api/chat",

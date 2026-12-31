@@ -46,7 +46,11 @@ async function setup(t) {
   const sent = [];
   const logs = [];
   let config = mergeConfig();
-  const stats = { totalRequests: 10, recentSessions: [{ chatId: 'a', question: 'private' }, { chatId: 'b' }] };
+  const stats = {
+    totalRequests: 10, recentSessions: [{ chatId: 'a', question: 'private' }, { chatId: 'b' }],
+    byChat: [{ chatId: 'b', chatType: 'group', requests: 7, success: 6, errors: 1, successRate: '85.7%',
+      avgLatencyMs: 125, inputTokens: 10, outputTokens: 15, users: { other: 7 }, uniqueUsers: 1, lastActiveAt: '2026-01-01T00:00:00Z' }],
+  };
   const { server, address, url } = await startAdminServer({
     port: 0, dataDir, batcher, tokens,
     getConfig: () => config, updateConfig: next => (config = mergeConfig(next)),
@@ -80,13 +84,25 @@ test('admin UI, config, logs, stats, injected AI test, hot persona list, artifac
   const { url, request } = await setup(t);
   const html = await (await fetch(url)).text();
   new Script(html.match(/<script>([\s\S]+)<\/script>/)[1]);
-  for (const id of ['personaId', 'copySnippet', 'tokensBody', 'artifactsBody']) assert.ok(html.includes('id="' + id + '"'));
+  for (const id of ['personaId', 'copySnippet', 'tokensBody', 'artifactsBody', 'chatStatsBody', 'routePriority',
+    'groupSharedMemory', 'enableGroupHistorySummary']) assert.ok(html.includes('id="' + id + '"'));
+  assert.match(html, /群路由优先/);
+  assert.match(html, /个人路由优先/);
   const config = (await request('/api/config')).data.config;
+  assert.equal(config.bot.routePriority, 'chat-first');
   config.defaultAi.personaId = 'analyst';
   config.bot.quietWindowMs = 0;
+  config.bot.routePriority = 'user-first';
+  config.bot.groupSharedMemory = false;
+  config.bot.enableGroupHistorySummary = false;
   assert.equal((await request('/api/config', config)).data.config.bot.quietWindowMs, 0);
-  assert.equal((await request('/api/config')).data.config.defaultAi.personaId, 'analyst');
-  assert.equal((await request('/api/stats')).data.stats.totalRequests, 10);
+  const saved = (await request('/api/config')).data.config;
+  assert.equal(saved.defaultAi.personaId, 'analyst');
+  assert.deepEqual(saved.bot, config.bot);
+  assert.equal((await request('/api/config', { bot: { routePriority: 'invalid' } })).status, 400);
+  const stats = (await request('/api/stats')).data.stats;
+  assert.equal(stats.totalRequests, 10);
+  assert.equal(stats.byChat[0].uniqueUsers, 1);
   assert.equal((await request('/api/logs')).data.status.wsReady, true);
   assert.equal((await request('/api/test-ai', { ai: config.defaultAi })).data.reply, 'analyst');
   assert.ok((await request('/api/personas')).data.personas.some(p => p.id === 'xingmiao'));
@@ -163,7 +179,9 @@ test('all seven tools work, scope list and calls agree, allowlist filters unscop
   assert.deepEqual((await run('list_artifacts')).artifacts, [{ chatId: 'a' }]);
   assert.ok((await run('list_personas')).personas.some(p => p.id === 'default'));
   assert.deepEqual((await run('get_bot_stats')), { recentRequests: 1, recentSessions: [{ chatId: 'a' }] });
-  assert.equal((await call(stats, 'get_bot_stats')).result.structuredContent.totalRequests, 10);
+  const unrestricted = (await call(stats, 'get_bot_stats')).result.structuredContent;
+  assert.equal(unrestricted.totalRequests, 10);
+  assert.deepEqual(unrestricted.byChat[0].users, { other: 7 });
   const args = { chatId: 'a', messageId: 'mb', text: 'hello', idempotencyKey: 'job' };
   assert.equal((await call(restricted, 'reply_feishu_message', args)).result.isError, true);
   assert.equal((await call(restricted, 'reply_feishu_message', { ...args, chatId: 'b' })).error.code, -32003);

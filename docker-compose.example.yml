@@ -12,10 +12,11 @@ services:
       TZ: Asia/Shanghai
       HOST: 0.0.0.0
       PORT: 3789
+      FASTPHIDE_CONFIG_PATH: /app/config/config.local.json
     ports:
       - "127.0.0.1:3789:3789"
     volumes:
-      - ./config.local.json:/app/config.local.json
+      - ./config:/app/config
       - ./data:/app/data
       - ./downloads:/app/downloads
       - ./personas:/app/personas

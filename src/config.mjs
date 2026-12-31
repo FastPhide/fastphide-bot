@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const DATA_DIR = path.resolve(process.env.FASTPHIDE_DATA_DIR || path.join(ROOT_DIR, 'data'));
-export const LOCAL_CONFIG_PATH = path.join(ROOT_DIR, 'config.local.json');
+export const LOCAL_CONFIG_PATH = path.resolve(
+  process.env.FASTPHIDE_CONFIG_PATH || path.join(ROOT_DIR, 'config.local.json')
+);
 export const EXAMPLE_CONFIG_PATH = path.join(ROOT_DIR, 'config.example.json');
 
 const DEFAULTS = {

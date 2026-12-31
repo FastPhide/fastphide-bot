@@ -7,8 +7,10 @@ import { pathToFileURL } from 'node:url';
 import { loadConfig, ROOT_DIR } from '../src/config.mjs';
 import { listPersonas } from '../src/personas.mjs';
 import { McpTokenStore } from '../src/mcp-auth.mjs';
+import { runSetup, SetupError } from '../src/setup.mjs';
 
 const usage = [
+  'fastphide-bot setup [--help] [--non-interactive] [--mode host-inbox|openai|custom-http|command]',
   'fastphide-bot start | adapter | status | stats | personas | check',
   'fastphide-bot mcp-create-token [--name NAME] [--scopes read,reply,download,stats] [--chats ID,ID]',
   'fastphide-bot mcp-list-tokens | mcp-revoke-token ID',
@@ -16,8 +18,10 @@ const usage = [
 
 const csv = value => value?.split(',').map(item => item.trim());
 
-export async function runCli([command, ...args], { store = new McpTokenStore(), getConfig = loadConfig } = {}) {
+export async function runCli([command, ...args], options = {}) {
+  const { store = new McpTokenStore(options.dataDir), getConfig = loadConfig } = options;
   switch (command) {
+    case 'setup': return runSetup(args, { ...options, store });
     case 'start': return (await import('../src/index.mjs')).main();
     case 'adapter':
       await import('../src/antigravity-adapter.mjs');
@@ -44,7 +48,8 @@ export async function runCli([command, ...args], { store = new McpTokenStore(), 
       if (args.length !== 1) throw new Error('Expected one token ID');
       return store.revoke(args[0]);
     case 'check': {
-      const files = ['src', 'bin'].flatMap(dir => fs.readdirSync(path.join(ROOT_DIR, dir))
+      const dirs = args.includes('--tests') ? ['src', 'bin', 'test'] : ['src', 'bin'];
+      const files = dirs.flatMap(dir => fs.readdirSync(path.join(ROOT_DIR, dir))
         .filter(file => file.endsWith('.mjs')).map(file => path.join(dir, file)));
       for (const file of files) {
         const checked = spawnSync(process.execPath, ['--check', file], { cwd: ROOT_DIR, stdio: 'inherit' });
@@ -67,7 +72,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process
     const output = await runCli(process.argv.slice(2));
     if (output !== undefined) process.stdout.write(JSON.stringify(output, null, 2) + '\n');
   } catch (err) {
-    const safe = /^(Invalid (scopes|allowedChatIds|token name)|Unknown token ID|Expected one token ID|Syntax check failed)/.test(err.message);
+    const safe = err instanceof SetupError ||
+      /^(Invalid (scopes|allowedChatIds|token name)|Unknown token ID|Expected one token ID|Syntax check failed)/.test(err.message);
     console.error(safe ? err.message : 'Command failed. Check arguments, local service and configuration.\n' + usage);
     process.exitCode = 1;
   }

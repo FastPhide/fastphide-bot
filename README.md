@@ -1,119 +1,360 @@
-# FastPhide Bot · 飞书 AI 桥接服务
+# FastPhide Bot
 
-基于飞书开放平台 **WebSocket 长连接**的群聊机器人桥接服务，支持自由替换任意 AI 接口链接，并支持按同事（`open_id`）或按群（`chat_id`）绑定不同的 AI 后端。
+基于飞书开放平台 **WebSocket 长连接**的可插拔 AI 机器人与本地 **Streamable HTTP MCP** 网关。无需公网 IP、域名或内网穿透，开箱即支持**自由替换任意 AI 接口**、**按同事/群独立路由**、**聊天附件自动下载分析**、**热加载 Markdown 人格**以及 **Antigravity / Codex / Claude Code 等外部 Agent 通过 MCP 接入**。
 
-## 核心能力
+> **运行要求**：Node.js `>= 20.0.0`（除 `@larksuiteoapi/node-sdk` 外零第三方运行时依赖）
 
-- **长连接实时监听**：无需公网 IP、无需域名、无需内网穿透，本地运行即可持续接收 `@机器人` 和单聊消息。
-- **可自由替换 AI 链接**：不写死任何 AI 厂商，内置三种协议适配器：
-  - `openai-compatible`：兼容 OpenAI / DeepSeek / Gemini OpenAI 兼容层 / Ollama / OneAPI / NewAPI / LiteLLM 等。
-  - `custom-http`：转发标准 JSON 到任意自定义 HTTP POST 接口，自动提取 `reply` / `text` / `answer` / `content` / `output` 或纯文本。
-  - `command`：调用任意本地 CLI 脚本或 Agent（stdin 输入、stdout 输出）。
-- **开放给同事自助使用**：
-  - **可视化配置面板**：启动后访问 `http://127.0.0.1:3789`，支持修改配置并热生效、测试 AI 链接、管理同事路由、查看实时日志。
-  - **私聊自助绑定**：同事直接私聊机器人发送 `/bind openai <AI链接> <模型> [API_KEY]` 或 `/bind http <自定义AI链接>`，即可把自己的 `@机器人` 请求路由到自己的 AI 服务，互不干扰。
-  - **独立部署**：也可以把本目录（不含 `config.local.json`）直接发给同事，复制 `config.example.json` 为 `config.local.json` 后填入自己的飞书应用和 AI 链接即可启动。
+---
 
-## 快速启动
+## 目录
 
-需要 Node.js 20 或更高版本。在飞书开放平台启用机器人和事件长连接，订阅 `im.message.receive_v1`，授权接收消息、回复和读取所需资源。将 `config.example.json` 复制为 `config.local.json`，填写自己的飞书凭据，也可通过 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 提供。
+- [整体架构](#整体架构)
+- [核心特性](#核心特性)
+- [快速开始](#快速开始)
+- [三种 AI 接入方式与团队共享](#三种-ai-接入方式与团队共享)
+- [飞书聊天指令](#飞书聊天指令)
+- [人格、消息合批与附件下载](#人格消息合批与附件下载)
+- [MCP 接入与工具清单](#mcp-接入与工具清单)
+- [命令行工具 (CLI)](#命令行工具-cli)
+- [项目结构与配置项](#项目结构与配置项)
+- [安全边界与离线测试](#安全边界与离线测试)
+
+---
+
+## 整体架构
+
+```mermaid
+flowchart LR
+  Feishu["飞书群聊 / 单聊"] <-->|"WebSocket 长连接<br/>im.message.receive_v1"| Core["FastPhide Bot Core<br/>src/index.mjs"]
+
+  Core --> Batcher["尾部静默合批 & 幂等回执<br/>src/batcher.mjs"]
+  Core --> Attach["附件流式下载 & SHA-256 索引<br/>src/attachments.mjs"]
+  Core --> Persona["热发现 Markdown 人格<br/>personas/*.md"]
+  Core --> Stats["持久化统计看板<br/>data/stats.json"]
+
+  Batcher --> Router["可插拔 AI 路由<br/>个人路由 > 群路由 > 默认 AI"]
+  Router --> OpenAI["OpenAI 兼容接口<br/>OpenAI / DeepSeek / Gemini / Ollama"]
+  Router --> CustomHTTP["自定义 HTTP POST 服务<br/>Dify / FastGPT / 自建 Agent"]
+  Router --> HostInbox["本地主机会话收件箱<br/>src/antigravity-adapter.mjs (:3790)"]
+  Router --> LocalCmd["本地 CLI 命令<br/>stdin -> stdout"]
+
+  Core --> Admin["本地控制台 & MCP 网关 (:3789)<br/>src/admin-ui.mjs + src/mcp-server.mjs"]
+  Admin --> WebUI["可视化配置 / 统计 / 令牌管理"]
+  Admin --> MCP["POST /mcp (Bearer Token)<br/>Antigravity / Codex / Claude Code"]
+```
+
+---
+
+## 核心特性
+
+| 模块 | 能力说明 |
+| --- | --- |
+| **飞书长连接** | 使用飞书官方 `WSClient` 出站建连，无需公网服务器或内网穿透；群聊严格按机器人 `open_id` 校验 `@机器人` 触发。 |
+| **不写死 AI 链接** | 同时支持 `openai-compatible`、`custom-http`、`command` 三种协议；配置面板修改后热重载，无需重启长连接。 |
+| **多同事 / 多群路由** | 按优先级 **个人路由 (`open_id`) > 群路由 (`chat_id`) > 默认 AI** 分发；同事可私聊 `/bind` 自助绑定自己的 AI。 |
+| **Streamable HTTP MCP** | 同端口暴露 `POST /mcp`，支持 SHA-256 哈希令牌、细粒度权限（`read`/`reply`/`download`/`stats`）、会话白名单与永久撤销。 |
+| **尾部静默合批** | 同一发送者短时间连发的多条拆句在静默窗内自动合并，只发一次“收到提示”与一次 AI 请求，完成后原地刷新回复。 |
+| **聊天文件本地分析** | 支持群引用文件、近期群文件自动回溯与单聊直传，流式下载至 `downloads/`，32 MiB 防护 + SHA-256 内容去重。 |
+| **热插拔 Markdown 人格** | 在 `personas/` 放入 `.md` 文件即时生效，无需重启；支持面板分配或群内 `/persona` 临时切换。 |
+| **统计与可观测性** | 持久化记录请求量、成功率、耗时、Token、活跃用户/群与独立会话 ID，支持控制台看板与飞书 `/stats`。 |
+
+---
+
+## 快速开始
+
+### 1. 配置飞书自建应用
+
+在 [飞书开放平台](https://open.feishu.cn/app) 创建企业自建应用并获取 `App ID` 与 `App Secret`：
+
+1. **添加应用能力**：开启 **机器人**。
+2. **权限管理（应用身份权限）**：开通以下权限：
+
+| 权限 Scope | 用途 | 必需 |
+| --- | --- | --- |
+| `im:message` | 获取与发送单聊、群组消息 | 是 |
+| `im:message.group_at_msg:readonly` | 接收群聊中 `@机器人` 的消息 | 是 |
+| `im:message:send_as_bot` | 以机器人身份发送与更新消息 | 是 |
+| `im:resource` | 下载聊天中的文件、图片、音视频附件 | 推荐 |
+| `im:message.group_msg` | 读取群引用文件与回溯近期群内附件 | 群文件分析必需 |
+
+3. **启动本地服务后再保存长连接**：先完成下方第 2 步把本机服务跑起来，再到飞书后台 **事件与回调 → 事件配置**，将订阅方式设为 **「使用长连接接收事件」** 并添加事件 `im.message.receive_v1`（接收消息）。
+4. **版本管理与发布**：创建版本并发布（如需开放给团队使用，在「可用范围」中勾选目标成员或全员），随后在飞书群设置中添加该应用机器人。
+
+### 2. 安装并启动
 
 ```bash
+git clone https://github.com/FastPhide/fastphide-bot.git
+cd fastphide-bot
 npm install
+```
+
+复制配置模板并填入你的飞书 `appId`、`appSecret`（也可通过环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 提供）：
+
+```powershell
+Copy-Item config.example.json config.local.json
+```
+
+启动主服务（飞书长连接 + 控制台 + MCP 网关）：
+
+```bash
 npm start
 ```
 
-启动后打开浏览器访问：`http://127.0.0.1:3789`
+启动后访问本地控制台：**http://127.0.0.1:3789**
 
-### 可选：接入本地 Antigravity 作为 AI 后端
+---
 
-如果不接外部 API Key，也可以在 Antigravity 环境中启动内置的本地 HTTP 适配器（默认监听 `http://127.0.0.1:3790/chat`）：
+## 三种 AI 接入方式与团队共享
 
-```bash
-npm run start:antigravity
-```
+### 方式一：自由替换 AI 链接（控制台 / 同事私聊自助绑定）
 
-然后在配置面板中选择 **自定义 HTTP AI 链接 (`custom-http`)**，填入 `http://127.0.0.1:3790/chat` 即可。适配器遵循标准 `custom-http` 协议，随时可无缝替换为其他 AI 链接。
+打开 **http://127.0.0.1:3789**，在默认 AI 或专属路由中选择协议并保存即可热生效：
 
-## 常用群内 / 私聊指令
+- **`openai-compatible`**：兼容 OpenAI、DeepSeek、Gemini OpenAI 兼容层、Ollama、OneAPI / NewAPI / LiteLLM 等。填入 `endpointUrl`（填到 `/v1` 或 `/chat/completions` 均可）、`model` 和可选 `apiKey`。
+- **`custom-http`**：向任意 `POST` URL 发送标准 JSON 并自动解析返回内容。
+- **`command`**：调用本地脚本或 CLI Agent，用户文本通过 `stdin` 传入，同时环境变量 `FEISHU_MESSAGE_JSON` 携带 `message`、`personaId`、`systemPrompt`、`chatId`、`chatType`、`senderOpenId` 与 `history`，`stdout` 即为回复内容。
 
-- `/persona` 查看当前角色，`/persona list` 列出可选角色，`/persona analyst` 切换角色
-- `/stats` 查看调用统计与最近会话
-- `/deep <问题>` 与 `/fast <问题>` 分别为本次请求选择 pro 和 flash
-- `/help`：查看全部指令
-- `/status`：查看当前生效的 AI 路由和链接状态
-- `/id`：获取当前用户的 `open_id` 和当前会话的 `chat_id`
-- `/clear`：清空当前会话上下文记忆
-- `/bind openai <AI链接> <模型名> [API_KEY]`：仅限私聊，绑定个人 OpenAI 兼容 AI
-- `/bind http <自定义AI接口URL> [API_KEY]`：仅限私聊，绑定个人自定义 HTTP AI
-- `/unbind`：解除个人绑定，恢复使用群默认或全局默认 AI
-
-## 自定义 HTTP 接口约定 (`custom-http`)
-
-服务向你的 URL 发送 `POST` 请求（`Content-Type: application/json`）：
+**自定义 HTTP (`custom-http`) 请求体约定：**
 
 ```json
 {
-  "message": "用户发的内容",
-  "prompt": "用户发的内容",
-  "text": "用户发的内容",
+  "message": "用户提问正文",
+  "prompt": "用户提问正文",
+  "text": "用户提问正文",
   "chatId": "oc_xxx",
   "chatType": "group",
   "senderOpenId": "ou_xxx",
   "messageId": "om_xxx",
-  "model": "",
-  "systemPrompt": "",
+  "model": "gpt-4o-mini",
+  "systemPrompt": "系统提示词（已追加角色内容）",
   "history": [
-    { "role": "user", "content": "..." },
-    { "role": "assistant", "content": "..." }
+    { "role": "user", "content": "上一轮提问" },
+    { "role": "assistant", "content": "上一轮回复" }
+  ],
+  "quotedText": "被引用的原消息文本（如有）",
+  "attachments": [
+    {
+      "sha256": "...",
+      "fileName": "report.pdf",
+      "localPath": "C:\\workspace\\fastphide-bot\\downloads\\...\\content.pdf",
+      "resourceType": "file",
+      "sizeBytes": 123456
+    }
   ]
 }
 ```
 
-你的服务返回纯文本，或任意包含 `reply` / `text` / `answer` / `content` / `output` 字段的 JSON 即可。
+你的服务返回纯文本，或返回包含 `reply` / `text` / `answer` / `content` / `output`（支持嵌套在 `data.*` 或 OpenAI `choices[0].message.content`）的 JSON 即可。可选同时返回 `conversationId`、`model`、`inputTokens`、`outputTokens` 供统计面板记录。
 
-## 角色、消息合并与附件
+**开放给同事自助使用：**
+- **共享同一机器人**：同事先私聊机器人发送 `/bind openai <AI链接> <模型名> [API_KEY]` 或 `/bind http <自定义AI接口URL> [API_KEY]`（仅允许私聊执行，防止群内泄露密钥）。绑定后，该同事在群里 `@机器人` 或私聊都会自动走他自己的 AI 链接；发送 `/unbind` 可随时解绑。
+- **独立部署**：同事直接克隆本仓库，复制 `config.example.json` 为 `config.local.json` 并填入自己的飞书应用与 AI 链接运行即可。
 
-- 在 `personas/` 顶层放入 UTF-8 Markdown，文件名去掉扩展名就是 ID，首个一级标题作为名称。内置 `default`、`analyst`、`xingmiao`。每次使用时重新读取，忽略隐藏文件、README.md、子目录、空文件和超过 64 KiB 的文件。修改后刷新面板即可更新选项。
-- 面板可分别设置 `defaultAi.personaId` 与 `routes[].ai.personaId`，缺省均为 `default`。个人路由优先于群路由，最后用默认 AI。飞书 `/persona` 只覆盖当前用户在当前会话中的选择，重启后恢复配置。找不到角色时回退到 default。角色正文追加在原 systemPrompt 后，命令后端仍从 stdin 收到原消息，可从环境变量 `FEISHU_MESSAGE_JSON` 读取 personaId、systemPrompt。
-- `bot.requireMentionInGroup` 开启时，只有确认 @ 机器人自身的群消息会被处理。连续来自同一会话和发送者的消息按换行合并，最后一条收到回复。每条新消息重置 `bot.quietWindowMs`（默认 1500 毫秒，0 立即处理），从首条起最多等待 `bot.maxCollectMs`（默认 6000 毫秒）。切换发送者、模型或发指令会结束当前批次。每批保留引用和附件，发送一次收到提示并记录一次 AI 调用。提示模式为 ai、preset 或 off。
-- 附件流式下载至 `downloads/`，单文件上限 32 MiB。相同 SHA-256 共用本地文件，每个会话单独保存最近来源。面板列出文件、哈希与路径。索引 `data/artifacts.json` 最多 500 条，淘汰索引不会删除本地文件。HTTP 后端会收到 quotedText 与 attachments 元数据，远端服务需另有文件访问能力。
-- 单主机会话收件箱沿用 `npm run start:antigravity`。主机会话运行 `node src/wait-next-message.mjs` 领取任务，处理后运行 `node src/reply-job.mjs <jobId> "<回复>"`，也支持 `@文件路径`。适配器的 /ack 与 /chat 保持独立。
+### 方式二：接入本地单主机会话收件箱（Antigravity 等交互式 Agent）
 
-## MCP 客户端
+如果希望所有飞书提问汇总到**同一个正在运行的本地 Agent 对话**中做深度思考与本地文件分析（无需额外模型 API Key，也不产生零散子会话）：
 
-服务随主程序启动。默认地址为 `http://127.0.0.1:3789/mcp`。本机管理面板可以读取配置凭据和执行本地命令，请保持回环监听，不要将面板或 /api 反向代理到公网。管理接口只接受本机连接。如需远程接入，只转发 /mcp 并保护传输安全。
+1. 启动本地队列适配器（默认监听 `http://127.0.0.1:3790/chat`）：
+   ```bash
+   npm run start:antigravity
+   ```
+2. 在控制台将默认 AI 设为 `custom-http`，地址填 `http://127.0.0.1:3790/chat`。
+3. 主机会话挂起长轮询等待脚本：
+   ```bash
+   node src/wait-next-message.mjs
+   ```
+4. 收到任务 JSON（包含 `jobId`、`message`、`quotedText`、`attachments` 本地路径）并完成分析后，回传回复：
+   ```bash
+   node src/reply-job.mjs <jobId> "你的完整回复内容"
+   # 长文本也支持从文件读取：
+   node src/reply-job.mjs <jobId> @reply.txt
+   ```
 
-在「MCP 访问令牌」选择最小权限，按需填写允许的 chat_id，创建后立即复制连接配置。令牌仅在创建响应中提供一次，关闭后无法恢复。只向受信任的客户端提供配置，勿提交或记录令牌。停用可恢复，撤销永久生效。CLI 与面板共用 `data/mcp-tokens.json`，只保存 SHA-256 摘要和授权信息。
+### 方式三：外部 Agent 通过 Streamable HTTP MCP 接入
 
-使用 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 的无状态 JSON 响应模式。每次 POST 发送一条 JSON-RPC 2.0 消息，带 `Authorization: Bearer <令牌>`、`Content-Type: application/json` 及 `Accept: application/json, text/event-stream`。先 initialize，再 notifications/initialized（返回 202），然后 tools/list、tools/call。令牌缺失、无效、停用或撤销返回 HTTP 401。权限或会话不匹配返回 JSON-RPC 错误 -32003。
+适用于希望用 **Antigravity / Codex / Claude Code / DeepSeek Harness** 等桌面 Agent 主动轮询群消息、读取附件和自主决定是否回复的场景。详见下方 [MCP 接入与工具清单](#mcp-接入与工具清单)。
 
-| 工具 | 所需权限 | 参数与返回 |
+---
+
+## 飞书聊天指令
+
+在群聊中 `@机器人 <指令>` 或私聊直接发送：
+
+| 指令 | 适用场景 | 说明 |
 | --- | --- | --- |
-| list_feishu_chats | read | 可选 limit，返回近期会话 |
-| get_recent_messages | read | 可选 chatId、after、limit，按到达顺序返回消息 |
-| wait_feishu_messages | read | 同上，timeoutMs 默认 25000，最大 30000。省略 after 等待新消息 |
-| reply_feishu_message | reply | chatId、messageId、text，可选 idempotencyKey。只能回复近期记录中属于该会话的消息 |
-| list_artifacts | download | 可选 chatId、limit，返回附件元数据和本地路径 |
-| list_personas | read | 返回角色名称和 ID |
-| get_bot_stats | stats | 返回统计。限制会话时仅返回允许会话的近期记录与条数 |
+| `/help` | 群聊 / 私聊 | 查看全部可用指令 |
+| `/status` | 群聊 / 私聊 | 查看当前生效的 AI 路由、角色、协议、模型与脱敏密钥 |
+| `/stats` | 群聊 / 私聊 | 查看累计/今日请求数、成功率、平均耗时、Token 与最近会话 |
+| `/id` | 群聊 / 私聊 | 获取自己的 `open_id` 与当前会话 `chat_id`（用于配置路由或 MCP 白名单） |
+| `/persona` | 群聊 / 私聊 | 查看当前角色 |
+| `/persona list` | 群聊 / 私聊 | 列出 `personas/` 下所有可用角色 |
+| `/persona <id>` | 群聊 / 私聊 | 临时切换当前用户在当前会话的角色（重启后恢复默认配置） |
+| `/deep <问题>` | 群聊 / 私聊 | 仅本次请求切换模型覆盖为 `pro` |
+| `/fast <问题>` | 群聊 / 私聊 | 仅本次请求切换模型覆盖为 `flash` |
+| `/clear` | 群聊 / 私聊 | 清空当前用户在当前会话的上下文记忆 |
+| `/bind openai <URL> <模型> [KEY]` | **仅限私聊** | 绑定个人 OpenAI 兼容 AI 链接 |
+| `/bind http <URL> [KEY]` | **仅限私聊** | 绑定个人自定义 HTTP AI 链接 |
+| `/unbind` | 群聊 / 私聊 | 解除个人 AI 绑定，恢复使用群路由或全局默认 AI |
 
-消息缓冲区保留最近 100 个会话，每个会话最多 100 条，重启清空。读取结果中最后一条的 cursor 可作为下一次 after；首次可传 0。limit 范围为 1 到 100。空白会话列表表示不限制，非空列表也会过滤未指定 chatId 的查询。回复按令牌、会话、原消息和幂等键去重，未提供键时使用回复正文。最近 500 条成功回执保存在 `data/receipts.json`。MCP 回复与内置 AI 回复独立运行。
+---
 
-## 统一命令行
+## 人格、消息合批与附件下载
 
-在项目目录执行，安装到 PATH 后可用 `fastphide-bot` 替代 `node bin/fastphide-bot.mjs`。status 和 stats 查询正在运行的本地服务，令牌管理无需启动服务。默认令牌只有 read 权限。
+### 1. 热发现 Markdown 人格 (`personas/*.md`)
+- 内置角色：`default`（通用助手）、`analyst`（分析师）、`xingmiao`（星喵）。
+- 在 `personas/` 顶层放入任意 UTF-8 `.md` 文件即可自动发现（无需重启）：文件名去后缀为 `id`，首个 `# 一级标题` 为显示名。
+- 自动忽略隐藏文件、`README.md`、子目录、空文件及大于 `64 KiB` 的文件。
+- 生效时角色正文会追加在原 `systemPrompt` 之后；如配置的角色文件不存在，自动回退至 `default`。
+
+### 2. 尾部静默合批与过渡提示
+- 同一会话同一发送者在 `bot.quietWindowMs`（默认 `1500ms`，设为 `0` 关闭合批）内连续发出的消息会被按换行合并为同一轮输入，最长等待 `bot.maxCollectMs`（默认 `6000ms`），避免拆句触发多次回复。
+- 收到消息后，按 `bot.ackMode` 先回复一条过渡提示，待 AI 生成完毕后调用 `im.v1.message.update` **原地刷新**为最终答复（更新失败时自动降级为新回复）：
+  - `ai`：优先请求适配器的 `/ack` 或轻量模型生成贴题过渡语（超时自动兜底到预设池）；
+  - `preset`：立即从可编辑预设池 + 场景关键词规则中无重复轮换；
+  - `off`：关闭过渡提示，直接输出最终回复。
+
+### 3. 聊天文件与图片下载 (`downloads/` & `data/artifacts.json`)
+支持三种触发方式自动将聊天附件下载到本机并传给 AI：
+1. **群里引用回复（推荐）**：右键任意文件/图片消息点「回复」，输入 `@机器人 帮我分析这个文件`。
+2. **近期文件自动回溯**：群里发完文件后 30 分钟内直接 `@机器人` 提及“文件/图片/表格/文档/刚才/分析”等关键词，自动查找并下载该群最近的一条附件消息。
+3. **单聊直传**：直接私聊机器人发送文件、图片、音频或视频。
+
+下载过程采用流式校验，单文件上限 **32 MiB**，按 **SHA-256** 去重共用本地文件，并按会话独立保存最近 500 条索引记录到 `data/artifacts.json`（可在控制台查看路径与哈希）。
+
+---
+
+## MCP 接入与工具清单
+
+主服务启动后自动在 **`http://127.0.0.1:3789/mcp`** 提供无状态 JSON 响应模式的 [Streamable HTTP MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 接口。
+
+### 1. 创建分权令牌
+
+在控制台 **「4. MCP 访问令牌」** 勾选最小权限并可选填写 `allowedChatIds`，或使用 CLI 创建：
 
 ```bash
+node bin/fastphide-bot.mjs mcp-create-token --name colleague-agent --scopes read,reply,download,stats --chats oc_xxx
+```
+
+> 令牌明文仅在创建时返回一次，服务端只保存 SHA-256 摘要在 `data/mcp-tokens.json`。停用可恢复，撤销永久生效。
+
+### 2. 客户端配置示例
+
+**通用 MCP JSON（Antigravity / Claude Code 等）：**
+
+```json
+{
+  "mcpServers": {
+    "fastphide": {
+      "url": "http://127.0.0.1:3789/mcp",
+      "headers": {
+        "Authorization": "Bearer fp_你的令牌"
+      }
+    }
+  }
+}
+```
+
+**Codex (`~/.codex/config.toml`)：**
+
+```toml
+[mcp_servers.fastphide]
+url = "http://127.0.0.1:3789/mcp"
+http_headers = { Authorization = "Bearer fp_你的令牌" }
+tool_timeout_sec = 60
+```
+
+### 3. MCP 工具清单
+
+| 工具名 | 所需 Scope | 参数与说明 |
+| --- | --- | --- |
+| `list_feishu_chats` | `read` | 可选 `limit`（1–100），列出近期有事件的会话 |
+| `get_recent_messages` | `read` | 可选 `chatId`、`after`（游标）、`limit`，按到达顺序读取缓冲消息 |
+| `wait_feishu_messages` | `read` | 可选 `chatId`、`after`、`limit`、`timeoutMs`（默认 25000，上限 30000），长轮询等待新消息 |
+| `reply_feishu_message` | `reply` | `chatId`、`messageId`、`text`、可选 `idempotencyKey`；强校验目标消息归属该 `chatId` 并通过 `data/receipts.json` 去重 |
+| `list_artifacts` | `download` | 可选 `chatId`、`limit`，列出已下载附件的元数据、SHA-256 与本地路径 |
+| `list_personas` | `read` | 列出当前 `personas/` 目录下的可用角色 ID 与名称 |
+| `get_bot_stats` | `stats` | 读取调用统计；受会话白名单限制的令牌仅能看到白名单会话的近期记录 |
+
+---
+
+## 命令行工具 (CLI)
+
+在项目目录运行（安装到全局 PATH 后可用 `fastphide-bot` 替代 `node bin/fastphide-bot.mjs`）：
+
+```bash
+# 启动飞书长连接主服务 + 控制台 + MCP
 node bin/fastphide-bot.mjs start
+
+# 启动本地 Antigravity 单主机会话收件箱适配器
 node bin/fastphide-bot.mjs adapter
+
+# 查询正在运行的本地服务状态 / 统计 / 角色列表
 node bin/fastphide-bot.mjs status
 node bin/fastphide-bot.mjs stats
 node bin/fastphide-bot.mjs personas
+
+# 离线管理 MCP 访问令牌（无需先启动主服务）
 node bin/fastphide-bot.mjs mcp-create-token --name desktop --scopes read,reply --chats oc_team
 node bin/fastphide-bot.mjs mcp-list-tokens
-node bin/fastphide-bot.mjs mcp-revoke-token <令牌ID>
+node bin/fastphide-bot.mjs mcp-revoke-token <token-id>
+
+# 检查全部源码模块语法
 node bin/fastphide-bot.mjs check
 ```
 
-请勿提交 `config.local.json`、`.env`、`data/`、`downloads/` 或任何凭据。运行 `npm run check` 检查 src 与 bin 下每个模块的语法，`npm test` 使用临时目录、模拟的飞书与 AI 处理器及本地随机端口进行离线测试。
+---
+
+## 项目结构与配置项
+
+```text
+fastphide-bot/
+├── bin/
+│   └── fastphide-bot.mjs        # 统一 CLI 入口
+├── personas/                    # 热发现 Markdown 角色卡目录
+│   ├── default.md
+│   ├── analyst.md
+│   └── xingmiao.md
+├── src/
+│   ├── index.mjs                # 飞书 WSClient 主入口、消息路由与指令处理
+│   ├── config.mjs               # 配置合并、环境变量覆盖与原子写入
+│   ├── ai-client.mjs            # openai-compatible / custom-http / command 适配器
+│   ├── batcher.mjs              # 尾部静默合批、有界事件缓冲与持久幂等回执
+│   ├── attachments.mjs          # 流式下载、32 MiB 限制与 SHA-256 附件索引
+│   ├── ack.mjs                  # 多样化收到提示与模型自由发挥过渡语
+│   ├── personas.mjs             # Markdown 人格扫描与 prompt 注入
+│   ├── stats.mjs                # 持久化统计存储与文本摘要
+│   ├── mcp-auth.mjs             # SHA-256 令牌存储、恒时比对与作用域校验
+│   ├── mcp-server.mjs           # Streamable HTTP MCP JSON-RPC 2.0 处理器
+│   ├── admin-ui.mjs             # 本地 Web 控制台与管理 API
+│   ├── storage.mjs              # 原子 JSON 记录读写
+│   ├── memory.mjs               # 会话短期记忆与消息去重
+│   ├── antigravity-adapter.mjs  # 单主机会话收件箱 HTTP 适配器 (:3790)
+│   ├── wait-next-message.mjs    # 主机会话长轮询领任务脚本
+│   └── reply-job.mjs            # 主机会话回传回复脚本
+├── test/
+│   ├── core.test.mjs            # 核心模块离线测试
+│   └── mcp-and-admin.test.mjs   # MCP 协议、权限、控制台与 CLI 离线测试
+├── config.example.json          # 配置模板（可安全提交）
+├── AGENTS.md                    # 仓库工程与安全规范
+└── package.json
+```
+
+**常用环境变量覆盖：**
+- `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_DOMAIN`（`feishu` 或 `lark`）
+- `HOST` / `PORT`（默认 `127.0.0.1` / `3789`）
+- `AI_TYPE` / `AI_ENDPOINT_URL` / `AI_API_KEY` / `AI_MODEL` / `AI_SYSTEM_PROMPT`
+- `FASTPHIDE_DATA_DIR`（自定义数据目录，默认 `./data`）
+
+---
+
+## 安全边界与离线测试
+
+- **严禁提交敏感文件**：`config.local.json`、`.env`、`data/`、`downloads/`、`logs/` 均已在 `.gitignore` 中忽略。
+- **管理面仅限回环访问**：控制台页面与 `/api/*` 强制校验回环来源、Host 与 Origin，请勿将控制台或 `/api` 暴露到公网；如确需远程接入，仅安全反代 `/mcp` 并开启 HTTPS。
+- **令牌与日志脱敏**：MCP 令牌仅落盘 SHA-256 摘要，日志与状态输出不打印明文密钥。
+- **开发验证**：
+
+```bash
+npm run check   # 语法检查全部 src/ 与 bin/ 模块
+npm test        # 19 项全离线单测与集成测试（使用临时目录与模拟处理器，无真实飞书调用）
+```

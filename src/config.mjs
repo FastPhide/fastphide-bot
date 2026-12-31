@@ -26,6 +26,9 @@ const DEFAULTS = {
     replyInThread: false,
     requireMentionInGroup: true,
     allowP2P: true,
+    routePriority: 'chat-first',
+    groupSharedMemory: true,
+    enableGroupHistorySummary: true,
     maxHistoryMessages: 12,
     historyTtlMinutes: 120,
     timeoutMs: 180000,
@@ -58,6 +61,9 @@ const DEFAULTS = {
 
 export function mergeConfig(raw = {}) {
   const bot = { ...DEFAULTS.bot, ...(raw.bot || {}) };
+  if (!['chat-first', 'user-first'].includes(bot.routePriority)) {
+    throw new RangeError('Invalid bot.routePriority');
+  }
   for (const field of ['quietWindowMs', 'maxCollectMs']) {
     if (!Number.isInteger(bot[field]) || bot[field] < 0 || bot[field] > 2147483647) {
       throw new RangeError('Invalid bot.' + field);
@@ -132,30 +138,18 @@ export function saveConfig(nextConfig, filePath = LOCAL_CONFIG_PATH) {
 }
 
 export function resolveAiProfile(config, { chatId, senderOpenId }) {
-  const activeRoutes = (config.routes || []).filter((r) => r.enabled !== false && r.matchValue);
-
-  if (senderOpenId) {
-    const userRoute = activeRoutes.find(
-      (r) => r.matchType === 'user' && r.matchValue === senderOpenId
+  const order = config.bot?.routePriority === 'user-first' ? ['user', 'chat'] : ['chat', 'user'];
+  for (const type of order) {
+    const value = type === 'chat' ? chatId : senderOpenId;
+    if (!value) continue;
+    const route = (config.routes || []).find(
+      candidate => candidate.enabled !== false && candidate.matchType === type && candidate.matchValue === value
     );
-    if (userRoute) {
+    if (route) {
       return {
-        source: `个人路由 (${userRoute.label || userRoute.id})`,
-        routeId: userRoute.id,
-        ai: userRoute.ai,
-      };
-    }
-  }
-
-  if (chatId) {
-    const chatRoute = activeRoutes.find(
-      (r) => r.matchType === 'chat' && r.matchValue === chatId
-    );
-    if (chatRoute) {
-      return {
-        source: `群路由 (${chatRoute.label || chatRoute.id})`,
-        routeId: chatRoute.id,
-        ai: chatRoute.ai,
+        source: `${type === 'chat' ? '群' : '个人'}路由 (${route.label || route.id})`,
+        routeId: route.id,
+        ai: route.ai,
       };
     }
   }

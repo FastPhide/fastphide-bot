@@ -1,9 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT_DIR } from './config.mjs';
+import { DATA_DIR } from './config.mjs';
 
-const DATA_DIR = path.join(ROOT_DIR, 'data');
-const STATS_PATH = path.join(DATA_DIR, 'stats.json');
 const MAX_RECENT_SESSIONS = 100;
 
 function todayKey() {
@@ -14,41 +12,54 @@ function todayKey() {
   return `${y}-${m}-${d}`;
 }
 
+function emptyUsage() {
+  return { requests: 0, success: 0, errors: 0, totalLatencyMs: 0, inputTokens: 0, outputTokens: 0 };
+}
+
+function createChat(previous) {
+  return { ...emptyUsage(), chatType: '', lastActiveAt: '', ...previous, users: Object.assign(Object.create(null), previous?.users) };
+}
+
+function summarizeChat(chatId, chat) {
+  const measured = chat.success + chat.errors;
+  return {
+    chatId, ...chat, users: { ...chat.users }, uniqueUsers: Object.keys(chat.users).length,
+    avgLatencyMs: measured ? Math.round(chat.totalLatencyMs / measured) : 0,
+    successRate: measured ? `${(100 * chat.success / measured).toFixed(1)}%` : '—',
+  };
+}
+
 function createEmptyStore() {
   return {
     startedAt: new Date().toISOString(),
-    totals: {
-      requests: 0,
-      success: 0,
-      errors: 0,
-      totalLatencyMs: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-    },
+    totals: emptyUsage(),
     byDay: {},
     byUser: {},
-    byChat: {},
+    byChat: Object.create(null),
     byRoute: {},
     recentSessions: [],
   };
 }
 
 export class StatsStore {
-  constructor() {
+  constructor(dataDir = DATA_DIR) {
+    this.file = path.join(dataDir, 'stats.json');
     this.data = this.load();
   }
 
   load() {
     try {
-      if (fs.existsSync(STATS_PATH)) {
-        const parsed = JSON.parse(fs.readFileSync(STATS_PATH, 'utf8'));
+      if (fs.existsSync(this.file)) {
+        const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+        const byChat = Object.create(null);
+        for (const [chatId, chat] of Object.entries(parsed.byChat || {})) byChat[chatId] = createChat(chat);
         return {
           ...createEmptyStore(),
           ...parsed,
-          totals: { ...createEmptyStore().totals, ...(parsed.totals || {}) },
+          totals: { ...emptyUsage(), ...(parsed.totals || {}) },
           byDay: parsed.byDay || {},
           byUser: parsed.byUser || {},
-          byChat: parsed.byChat || {},
+          byChat,
           byRoute: parsed.byRoute || {},
           recentSessions: Array.isArray(parsed.recentSessions) ? parsed.recentSessions : [],
         };
@@ -61,10 +72,10 @@ export class StatsStore {
 
   save() {
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = `${STATS_PATH}.tmp`;
+      fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp`;
       fs.writeFileSync(tmp, `${JSON.stringify(this.data, null, 2)}\n`, 'utf8');
-      fs.renameSync(tmp, STATS_PATH);
+      fs.renameSync(tmp, this.file);
     } catch {
       // Avoid crashing message loop on disk write error
     }
@@ -78,12 +89,16 @@ export class StatsStore {
     const inputTokens = Number(entry.inputTokens) || 0;
     const outputTokens = Number(entry.outputTokens) || 0;
 
-    this.data.totals.requests += 1;
-    if (ok) this.data.totals.success += 1;
-    else this.data.totals.errors += 1;
-    this.data.totals.totalLatencyMs += latencyMs;
-    this.data.totals.inputTokens += inputTokens;
-    this.data.totals.outputTokens += outputTokens;
+    function recordUsage(usage) {
+      usage.requests += 1;
+      if (ok) usage.success += 1;
+      else usage.errors += 1;
+      usage.totalLatencyMs += latencyMs;
+      usage.inputTokens += inputTokens;
+      usage.outputTokens += outputTokens;
+    }
+
+    recordUsage(this.data.totals);
 
     if (!this.data.byDay[day]) {
       this.data.byDay[day] = { requests: 0, success: 0, errors: 0 };
@@ -109,15 +124,13 @@ export class StatsStore {
     }
 
     if (entry.chatId) {
-      const c = this.data.byChat[entry.chatId] || {
-        requests: 0,
-        chatType: entry.chatType || '',
-        lastActiveAt: '',
-      };
-      c.requests += 1;
-      c.chatType = entry.chatType || c.chatType;
-      c.lastActiveAt = nowIso;
-      this.data.byChat[entry.chatId] = c;
+      const chat = this.data.byChat[entry.chatId] ??= createChat();
+      recordUsage(chat);
+      chat.chatType = entry.chatType || chat.chatType;
+      chat.lastActiveAt = nowIso;
+      if (entry.senderOpenId) {
+        chat.users[entry.senderOpenId] = (chat.users[entry.senderOpenId] || 0) + 1;
+      }
     }
 
     const routeKey = entry.route || 'Default AI';
@@ -172,6 +185,9 @@ export class StatsStore {
       totalOutputTokens: t.outputTokens,
       uniqueUsers: Object.keys(this.data.byUser).length,
       uniqueChats: Object.keys(this.data.byChat).length,
+      byChat: Object.entries(this.data.byChat)
+        .map(([chatId, chat]) => summarizeChat(chatId, chat))
+        .sort((first, second) => second.lastActiveAt.localeCompare(first.lastActiveAt)),
       byRoute: Object.entries(this.data.byRoute).map(([name, v]) => ({
         name,
         requests: v.requests,
@@ -180,6 +196,23 @@ export class StatsStore {
       })),
       recentSessions: this.data.recentSessions.slice(0, 30),
     };
+  }
+
+  formatChatReport(chatId) {
+    const chat = this.data.byChat[chatId];
+    if (!chat) return '当前会话暂无机器人调用记录。';
+    const summary = summarizeChat(chatId, chat);
+    const lines = [
+      `当前${chat.chatType === 'group' ? '群聊' : '会话'}调用统计：`,
+      `- 累计处理：${chat.requests} 次（成功 ${chat.success} 次，失败 ${chat.errors} 次，成功率 ${summary.successRate}）`,
+      `- 平均耗时：${summary.avgLatencyMs} ms`,
+      `- 累计 Token：输入 ${chat.inputTokens} / 输出 ${chat.outputTokens}`,
+      `- 活跃成员：${summary.uniqueUsers} 人`,
+    ];
+    const top = Object.entries(chat.users).sort((first, second) => second[1] - first[1]).slice(0, 5);
+    for (const [openId, count] of top) lines.push(`  • [user:${openId.slice(-6)}] ${count} 次`);
+    if (chat.requests > chat.success + chat.errors) lines.push('升级前的调用仅计入累计处理次数。');
+    return lines.join('\n');
   }
 
   formatTextReport() {

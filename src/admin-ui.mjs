@@ -51,6 +51,8 @@ const HTML_PAGE = `<!doctype html>
       border-radius: 12px; padding: 18px; margin-bottom: 18px;
     }
     .card h2 { margin: 0 0 12px; font-size: 16px; color: var(--accent); }
+    .card h3 { margin: 18px 0 6px; font-size: 14px; }
+    #chatStatsBody { font-variant-numeric: tabular-nums; }
     .grid > * { min-width: 0; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
     .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
@@ -125,8 +127,19 @@ const HTML_PAGE = `<!doctype html>
     <div class="card">
       <h2>1. 统计看板与独立会话记录</h2>
       <div class="kpi-grid" id="kpiGrid"></div>
-      <div style="overflow:auto;">
-        <table>
+      <h3 id="chatStatsTitle">各会话调用统计</h3>
+      <div class="scroll">
+        <table aria-labelledby="chatStatsTitle">
+          <thead><tr>
+            <th>会话 / chat_id</th><th>请求</th><th>成功 / 失败</th><th>成功率</th>
+            <th>平均耗时</th><th>Token (入/出)</th><th>活跃成员</th><th>最近活跃</th>
+          </tr></thead>
+          <tbody id="chatStatsBody"><tr><td colspan="8" class="hint">暂无会话统计</td></tr></tbody>
+        </table>
+      </div>
+      <h3 id="sessionsTitle">最近调用</h3>
+      <div class="scroll">
+        <table aria-labelledby="sessionsTitle">
           <thead>
             <tr>
               <th>时间</th>
@@ -222,6 +235,19 @@ const HTML_PAGE = `<!doctype html>
         <label class="check-inline"><input type="checkbox" id="replyInThread" /> 以话题形式回复</label>
         <label class="check-inline"><input type="checkbox" id="allowDmBind" /> 允许同事私聊 /bind 绑定自己的 AI 链接</label>
       </div>
+      <h3>群聊协作</h3>
+      <div class="grid">
+        <div>
+          <label for="routePriority">路由优先级</label>
+          <select id="routePriority">
+            <option value="chat-first">群路由优先</option>
+            <option value="user-first">个人路由优先</option>
+          </select>
+        </div>
+        <label class="check-inline"><input type="checkbox" id="groupSharedMemory" /> 同群成员共享对话记忆</label>
+        <label class="check-inline"><input type="checkbox" id="enableGroupHistorySummary" /> 允许 /summary 和自动群聊分析</label>
+      </div>
+      <div class="hint">共享记忆和群历史会发送给当前路由的 AI，可能包括成员绑定的个人接口。群聊分析需要群消息读取权限。</div>
       <div class="row">
         <button id="saveBtn">保存配置并立即生效</button>
         <button class="secondary" id="testBtn">测试当前 AI 链接</button>
@@ -232,7 +258,7 @@ const HTML_PAGE = `<!doctype html>
     <div class="card">
       <h2>3. 同事 / 群专属 AI 路由（开放给同事各自绑定独立 AI）</h2>
       <div class="hint" style="margin-bottom:12px;">
-        优先级：个人路由 (open_id) &gt; 群路由 (chat_id) &gt; 默认 AI 配置。在飞书里发 <code>/id</code> 获取 ID，发 <code>/stats</code> 查看统计。
+        <span id="priorityHint" aria-live="polite"></span> 在飞书里发 <code>/id</code> 获取 ID，发 <code>/stats chat</code> 查看当前会话统计。
       </div>
       <div id="routesBox"></div>
       <div class="row">
@@ -399,6 +425,19 @@ const HTML_PAGE = `<!doctype html>
         .map((x) => \`<div class="kpi"><div class="k">\${esc(x.k)}</div><div class="v">\${esc(x.v)}</div></div>\`)
         .join('');
 
+      byId('chatStatsBody').innerHTML = (stats.byChat || []).map(chat => \`
+        <tr>
+          <td>\${chat.chatType === 'group' ? '群聊' : '私聊'} <code>\${esc(chat.chatId)}</code></td>
+          <td>\${esc(chat.requests)}</td>
+          <td>\${esc(chat.success)} / \${esc(chat.errors)}</td>
+          <td>\${esc(chat.successRate)}</td>
+          <td>\${chat.success + chat.errors ? esc(chat.avgLatencyMs) + ' ms' : '—'}</td>
+          <td>\${esc(chat.inputTokens)} / \${esc(chat.outputTokens)}</td>
+          <td>\${esc(chat.uniqueUsers)}</td>
+          <td>\${esc(new Date(chat.lastActiveAt).toLocaleString('zh-CN', { hour12: false }))}</td>
+        </tr>
+      \`).join('') || '<tr><td colspan="8" class="hint">暂无会话统计</td></tr>';
+
       const rows = stats.recentSessions || [];
       const tbody = document.getElementById('sessionsBody');
       if (!rows.length) {
@@ -418,6 +457,13 @@ const HTML_PAGE = `<!doctype html>
         </tr>
       \`).join('');
     }
+
+    function renderPriority() {
+      byId('priorityHint').textContent = byId('routePriority').value === 'user-first'
+        ? '优先级：个人路由 (open_id) > 群路由 (chat_id) > 默认 AI 配置。'
+        : '优先级：群路由 (chat_id) > 个人路由 (open_id) > 默认 AI 配置。';
+    }
+    byId('routePriority').onchange = renderPriority;
 
     function renderRoutes() {
       const box = document.getElementById('routesBox');
@@ -521,6 +567,9 @@ const HTML_PAGE = `<!doctype html>
           ...currentConfig.bot,
           quietWindowMs: Number(byId('quietWindowMs').value),
           maxCollectMs: Number(byId('maxCollectMs').value),
+          routePriority: byId('routePriority').value,
+          groupSharedMemory: byId('groupSharedMemory').checked,
+          enableGroupHistorySummary: byId('enableGroupHistorySummary').checked,
           requireMentionInGroup: document.getElementById('requireMention').checked,
           allowP2P: document.getElementById('allowP2P').checked,
           replyInThread: document.getElementById('replyInThread').checked,
@@ -554,6 +603,10 @@ const HTML_PAGE = `<!doctype html>
       byId('personaId').innerHTML = personaOptions(ai.personaId);
       byId('quietWindowMs').value = currentConfig.bot?.quietWindowMs ?? 1500;
       byId('maxCollectMs').value = currentConfig.bot?.maxCollectMs ?? 6000;
+      byId('routePriority').value = currentConfig.bot?.routePriority || 'chat-first';
+      byId('groupSharedMemory').checked = currentConfig.bot?.groupSharedMemory !== false;
+      byId('enableGroupHistorySummary').checked = currentConfig.bot?.enableGroupHistorySummary !== false;
+      renderPriority();
       document.getElementById('aiType').value = ai.type || 'openai-compatible';
       document.getElementById('aiName').value = ai.name || '';
       document.getElementById('aiUrl').value = ai.endpointUrl || '';

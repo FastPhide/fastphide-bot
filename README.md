@@ -57,7 +57,8 @@ flowchart LR
   Core --> Persona["热发现 Markdown 人格<br/>personas/*.md"]
   Core --> Stats["持久化统计看板<br/>data/stats.json"]
 
-  Batcher --> Router["可插拔 AI 路由<br/>个人路由 > 群路由 > 默认 AI"]
+  Core --> History["群聊历史与摘要<br/>src/group-history.mjs"]
+  Batcher --> Router["可插拔 AI 路由<br/>默认：群路由 > 个人路由 > 默认 AI"]
   Router --> OpenAI["OpenAI 兼容接口<br/>OpenAI / DeepSeek / Gemini / Ollama"]
   Router --> CustomHTTP["自定义 HTTP POST 服务<br/>Dify / FastGPT / 自建 Agent"]
   Router --> HostInbox["本地主机会话收件箱<br/>src/antigravity-adapter.mjs (:3790)"]
@@ -76,12 +77,13 @@ flowchart LR
 | --- | --- |
 | **飞书长连接** | 使用飞书官方 `WSClient` 出站建连，无需公网服务器或内网穿透；群聊严格按机器人 `open_id` 校验 `@机器人` 触发。 |
 | **不写死 AI 链接** | 同时支持 `openai-compatible`、`custom-http`、`command` 三种协议；配置面板修改后热重载，无需重启长连接。 |
-| **多同事 / 多群路由** | 按优先级 **个人路由 (`open_id`) > 群路由 (`chat_id`) > 默认 AI** 分发；同事可私聊 `/bind` 自助绑定自己的 AI。 |
+| **多同事 / 多群路由** | 默认 **群路由 (`chat_id`) > 个人路由 (`open_id`) > 默认 AI**，可切换为个人优先；同事可私聊 `/bind` 自助绑定自己的 AI。 |
+| **群聊协作** | 同群成员可接续提问；用 `/summary` 或自然语言总结群消息、统计发言、提取待办。 |
 | **Streamable HTTP MCP** | 同端口暴露 `POST /mcp`，支持 SHA-256 哈希令牌、细粒度权限（`read`/`reply`/`download`/`stats`）、会话白名单与永久撤销。 |
 | **尾部静默合批** | 同一发送者短时间连发的多条拆句在静默窗内自动合并，只发一次“收到提示”与一次 AI 请求，完成后原地刷新回复。 |
 | **聊天文件本地分析** | 支持群引用文件、近期群文件自动回溯与单聊直传，流式下载至 `downloads/`，32 MiB 防护 + SHA-256 内容去重。 |
 | **热插拔 Markdown 人格** | 在 `personas/` 放入 `.md` 文件即时生效，无需重启；支持面板分配或群内 `/persona` 临时切换。 |
-| **统计与可观测性** | 持久化记录请求量、成功率、耗时、Token、活跃用户/群与独立会话 ID，支持控制台看板与飞书 `/stats`。 |
+| **统计与可观测性** | 控制台按会话展示请求量、成功率、耗时、Token 和活跃人数。飞书 `/stats` 看全局，`/stats chat` 看当前会话。 |
 
 ---
 
@@ -100,7 +102,7 @@ flowchart LR
 | `im:message.group_at_msg:readonly` | 接收群聊中 `@机器人` 的消息 | 群聊必需 |
 | `im:message:send_as_bot` | 以机器人身份发送与更新消息 | 是 |
 | `im:resource` | 下载聊天中的文件、图片、音视频附件 | 推荐 |
-| `im:message:readonly` 和 `im:message.group_msg` | 读取群引用文件与回溯近期群内附件 | 回溯群文件时需要 |
+| `im:message:readonly` 和 `im:message.group_msg` | 读取群历史消息、引用文件与近期群内附件 | 群聊总结、统计发言和回溯群文件时需要 |
 
 3. **启动本地服务后再保存长连接**：先完成下方第 2 步把本机服务跑起来，再到飞书后台 **事件与回调 → 事件配置**，将订阅方式设为 **「使用长连接接收事件」** 并添加事件 `im.message.receive_v1`（接收消息）。
 4. **版本管理与发布**：创建版本并发布（如需开放给团队使用，在「可用范围」中勾选目标成员或全员），随后在飞书群设置中添加该应用机器人。
@@ -155,7 +157,7 @@ npm start
   "model": "gpt-4o-mini",
   "systemPrompt": "系统提示词（已追加角色内容）",
   "history": [
-    { "role": "user", "content": "上一轮提问" },
+    { "role": "user", "content": "[user:abc123] 上一轮提问" },
     { "role": "assistant", "content": "上一轮回复" }
   ],
   "quotedText": "被引用的原消息文本（如有）",
@@ -174,8 +176,18 @@ npm start
 你的服务返回纯文本，或返回包含 `reply` / `text` / `answer` / `content` / `output`（支持嵌套在 `data.*` 或 OpenAI `choices[0].message.content`）的 JSON 即可。可选同时返回 `conversationId`、`model`、`inputTokens`、`outputTokens` 供统计面板记录。
 
 **开放给同事自助使用：**
-- **共享同一机器人**：同事先私聊机器人发送 `/bind openai <AI链接> <模型名> [API_KEY]` 或 `/bind http <自定义AI接口URL> [API_KEY]`（仅允许私聊执行，防止群内泄露密钥）。绑定后，该同事在群里 `@机器人` 或私聊都会自动走他自己的 AI 链接；发送 `/unbind` 可随时解绑。
+- **共享同一机器人**：同事私聊发送 `/bind openai <AI链接> <模型名> [API_KEY]` 或 `/bind http <自定义AI接口URL> [API_KEY]`（仅允许私聊执行）。默认情况下，群内已有启用的群路由时仍使用群 AI。发送 `/status` 查看当前路由，`/unbind` 解除个人绑定。
 - **独立部署**可运行 `node bin/fastphide-bot.mjs setup --verify-feishu`，选择本机对话、兼容接口、自建 HTTP 或本地命令。
+
+**群聊协作设置**（控制台或配置文件的 `bot` 字段，旧配置缺少字段时也使用以下默认值）：
+
+| 设置 | 默认值 | 行为 |
+| --- | --- | --- |
+| `bot.routePriority` | `chat-first` | 先查群路由，再查个人路由；设为 `user-first` 恢复个人优先。只匹配启用的路由，同类按列表顺序取第一条，都未命中时使用 `defaultAi`。 |
+| `bot.groupSharedMemory` | `true` | 以 `chat_id` 共享机器人问答，历史提问带 `[user:末六位]` 标签。设为 `false` 时按会话和成员隔离。私聊和 `/persona` 临时角色始终按成员隔离。 |
+| `bot.enableGroupHistorySummary` | `true` | 允许群内 `/summary` 和明确要求总结、分析、统计群消息的自然语言提问读取飞书群历史。设为 `false` 不会关闭机器人问答记忆。 |
+
+**数据发送范围**：共享记忆和拉取的群消息会随请求发往当次命中的 AI，包括可能命中的个人接口。团队群建议配置可信的群路由并保留群优先。若不希望发送其他成员的对话，请同时关闭共享记忆与群历史总结。
 
 ### 方式二：接入本地单主机会话收件箱（Antigravity 等交互式 Agent）
 
@@ -212,16 +224,25 @@ npm start
 | `/help` | 群聊 / 私聊 | 查看全部可用指令 |
 | `/status` | 群聊 / 私聊 | 查看当前生效的 AI 路由、角色、协议、模型与脱敏密钥 |
 | `/stats` | 群聊 / 私聊 | 查看累计/今日请求数、成功率、平均耗时、Token 与最近会话 |
+| `/stats chat` 或 `/stats here` | 群聊 / 私聊 | 只看当前会话的机器人请求数、成功/失败次数、成功率、平均耗时、输入/输出 Token、活跃人数及调用最多的五位成员 |
+| `/summary [条数] [重点]` | 仅群聊 | 默认取最近 50 条，条数限制在 5～100；可省略条数直接指定重点，例如 `/summary 只列待办` |
 | `/id` | 群聊 / 私聊 | 获取自己的 `open_id` 与当前会话 `chat_id`（用于配置路由或 MCP 白名单） |
 | `/persona` | 群聊 / 私聊 | 查看当前角色 |
 | `/persona list` | 群聊 / 私聊 | 列出 `personas/` 下所有可用角色 |
 | `/persona <id>` | 群聊 / 私聊 | 临时切换当前用户在当前会话的角色（重启后恢复默认配置） |
 | `/deep <问题>` | 群聊 / 私聊 | 仅本次请求切换模型覆盖为 `pro` |
 | `/fast <问题>` | 群聊 / 私聊 | 仅本次请求切换模型覆盖为 `flash` |
-| `/clear` | 群聊 / 私聊 | 清空当前用户在当前会话的上下文记忆 |
+| `/clear` | 群聊 / 私聊 | 清空当前问答记忆；共享模式下对本群所有成员生效，不删除飞书消息、统计或角色设置 |
 | `/bind openai <URL> <模型> [KEY]` | **仅限私聊** | 绑定个人 OpenAI 兼容 AI 链接 |
 | `/bind http <URL> [KEY]` | **仅限私聊** | 绑定个人自定义 HTTP AI 链接 |
 | `/unbind` | 群聊 / 私聊 | 解除个人 AI 绑定，恢复使用群路由或全局默认 AI |
+
+### 群历史和调用统计的区别
+
+- `@机器人 /summary 80 提取本周发布的结论、负责人和截止日期`：按当前路由调用 AI，沿用收到提示和原地更新。`@机器人 统计一下群里谁发言最多` 等明确的群聊问题自动带上最近最多 40 条消息。开启 `requireMentionInGroup` 时，仍须 @机器人本身。
+- 读取范围仅为当前群中机器人有权查看的近期文本和富文本，可能包含未 @ 机器人的发言。排除已删除、空白、本次提问及占位回复，按北京时间从早到晚排列，最多 12,000 字符，优先保留较新的消息。结果只代表这段记录，不代表全天或全群历史。无权限或无内容时直接提示，不让 AI 猜测。
+- 共享记忆只保存机器人问答，受 `maxHistoryMessages` 和 `historyTtlMinutes` 限制。拉取的原始记录只用于本次 AI 请求，不追加到问答记忆、统计问题摘要或 MCP 事件列表。
+- `/stats chat` 统计的是当前会话向机器人发起的请求，不是群内全部发言；同一批消息计一次，群历史读取失败或无可分析内容计为失败。旧版已有的会话请求数会保留，成功率、耗时、Token 和成员明细从升级后开始计算。
 
 ---
 
@@ -353,6 +374,7 @@ fastphide-bot/
 │   ├── config.mjs               # 配置合并、环境变量覆盖与原子写入
 │   ├── ai-client.mjs            # openai-compatible / custom-http / command 适配器
 │   ├── batcher.mjs              # 尾部静默合批、有界事件缓冲与持久幂等回执
+│   ├── group-history.mjs        # 群历史提问识别、分页读取与按时间格式化
 │   ├── attachments.mjs          # 流式下载、32 MiB 限制与 SHA-256 附件索引
 │   ├── ack.mjs                  # 多样化收到提示与模型自由发挥过渡语
 │   ├── personas.mjs             # Markdown 人格扫描与 prompt 注入

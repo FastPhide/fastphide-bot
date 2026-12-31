@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/index.mjs",
     "start:antigravity": "node src/antigravity-adapter.mjs",
-    "check": "node bin/fastphide-bot.mjs check",
+    "check": "node bin/fastphide-bot.mjs check --tests",
     "test": "node --input-type=module -e \"import { readdirSync } from 'node:fs'; for (const file of readdirSync('test')) if (file.endsWith('.test.mjs')) await import('./test/' + file)\""
   },
   "engines": {

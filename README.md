@@ -1,5 +1,30 @@
 # FastPhide Bot
 
+## 同事 1 分钟上手（一键接入自己的对话）
+
+在 Antigravity、Codex 或 Claude Code **新对话**中，选一段直接粘贴。自建应用的发布和审批时间取决于所在团队。
+
+**已有团队机器人，零部署绑定个人 AI 接口**
+
+```text
+团队已经在用 FastPhide Bot。请帮我用飞书私聊 /bind 绑定自己的 AI 接口。
+先确认接口类型、机器人主机能访问的地址和模型名，再生成可复制的 /bind openai 或 /bind http 指令。
+密钥只留占位符，不要让我发到这个对话里。带我用 /status 和一道普通问题验证，再告诉我如何 /unbind。
+```
+
+**让本次对话直接接收和回答飞书消息**
+
+```text
+请在本机克隆或复用 https://github.com/FastPhide/fastphide-bot，阅读 AGENTS.md、AGENT_INSTALL.md 和 skills/fastphide-bot-setup/SKILL.md。
+请实际安装依赖并运行离线检查，带我创建飞书自建应用、启用机器人，在本机用 setup --mode host-inbox --verify-feishu 隐藏输入凭据。
+启动收件箱和主服务，指导我保存长连接、订阅接收消息事件并发布。请在本次对话中领取我的测试消息并回传短码，直到我在飞书看到最终回复。
+不要在聊天或日志中输出密钥，不要签发 MCP 令牌。最后告诉我如何继续接收消息和停止服务。
+```
+
+`/bind` 需要共享主机能访问的接口，密钥会经过飞书并保存在共享主机。接入当前对话请选第二段，并保持对话运行。详见[安装与验收手册](AGENT_INSTALL.md)。
+
+## 项目简介
+
 基于飞书开放平台 **WebSocket 长连接**的可插拔 AI 机器人与本地 **Streamable HTTP MCP** 网关。无需公网 IP、域名或内网穿透，开箱即支持**自由替换任意 AI 接口**、**按同事/群独立路由**、**聊天附件自动下载分析**、**热加载 Markdown 人格**以及 **Antigravity / Codex / Claude Code 等外部 Agent 通过 MCP 接入**。
 
 > **运行要求**：Node.js `>= 20.0.0`（除 `@larksuiteoapi/node-sdk` 外零第三方运行时依赖）
@@ -71,11 +96,11 @@ flowchart LR
 
 | 权限 Scope | 用途 | 必需 |
 | --- | --- | --- |
-| `im:message` | 获取与发送单聊、群组消息 | 是 |
-| `im:message.group_at_msg:readonly` | 接收群聊中 `@机器人` 的消息 | 是 |
+| `im:message.p2p_msg:readonly` | 接收用户私聊机器人的消息 | 私聊必需 |
+| `im:message.group_at_msg:readonly` | 接收群聊中 `@机器人` 的消息 | 群聊必需 |
 | `im:message:send_as_bot` | 以机器人身份发送与更新消息 | 是 |
 | `im:resource` | 下载聊天中的文件、图片、音视频附件 | 推荐 |
-| `im:message.group_msg` | 读取群引用文件与回溯近期群内附件 | 群文件分析必需 |
+| `im:message:readonly` 和 `im:message.group_msg` | 读取群引用文件与回溯近期群内附件 | 回溯群文件时需要 |
 
 3. **启动本地服务后再保存长连接**：先完成下方第 2 步把本机服务跑起来，再到飞书后台 **事件与回调 → 事件配置**，将订阅方式设为 **「使用长连接接收事件」** 并添加事件 `im.message.receive_v1`（接收消息）。
 4. **版本管理与发布**：创建版本并发布（如需开放给团队使用，在「可用范围」中勾选目标成员或全员），随后在飞书群设置中添加该应用机器人。
@@ -85,22 +110,24 @@ flowchart LR
 ```bash
 git clone https://github.com/FastPhide/fastphide-bot.git
 cd fastphide-bot
-npm install
+npm ci
+node bin/fastphide-bot.mjs setup --verify-feishu
 ```
 
-复制配置模板并填入你的飞书 `appId`、`appSecret`（也可通过环境变量 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 提供）：
+在本地终端按提示输入凭据并选择模式。默认 `host-inbox` 将消息交给当前 AI 对话。Windows 可一键启动所需服务。
 
 ```powershell
-Copy-Item config.example.json config.local.json
+powershell.exe -NoProfile -File .\scripts\start-all.ps1
 ```
 
-启动主服务（飞书长连接 + 控制台 + MCP 网关）：
+其他平台在独立终端分别执行以下命令。直接调用 AI 接口或本机命令时只需第二条。
 
 ```bash
+npm run start:antigravity
 npm start
 ```
 
-启动后访问本地控制台：**http://127.0.0.1:3789**
+启动后访问[本地控制台](http://127.0.0.1:3789)，返回飞书后台完成事件订阅和发布。主机模式还要在本次 AI 对话中运行 `node src/wait-next-message.mjs`，按[安装手册](AGENT_INSTALL.md)回传第一条测试消息。
 
 ---
 
@@ -148,7 +175,7 @@ npm start
 
 **开放给同事自助使用：**
 - **共享同一机器人**：同事先私聊机器人发送 `/bind openai <AI链接> <模型名> [API_KEY]` 或 `/bind http <自定义AI接口URL> [API_KEY]`（仅允许私聊执行，防止群内泄露密钥）。绑定后，该同事在群里 `@机器人` 或私聊都会自动走他自己的 AI 链接；发送 `/unbind` 可随时解绑。
-- **独立部署**：同事直接克隆本仓库，复制 `config.example.json` 为 `config.local.json` 并填入自己的飞书应用与 AI 链接运行即可。
+- **独立部署**可运行 `node bin/fastphide-bot.mjs setup --verify-feishu`，选择本机对话、兼容接口、自建 HTTP 或本地命令。
 
 ### 方式二：接入本地单主机会话收件箱（Antigravity 等交互式 Agent）
 
@@ -282,6 +309,10 @@ tool_timeout_sec = 60
 在项目目录运行（安装到全局 PATH 后可用 `fastphide-bot` 替代 `node bin/fastphide-bot.mjs`）：
 
 ```bash
+# 查看向导参数，在本地终端配置并校验飞书凭据
+node bin/fastphide-bot.mjs setup --help
+node bin/fastphide-bot.mjs setup --mode host-inbox --verify-feishu
+
 # 启动飞书长连接主服务 + 控制台 + MCP
 node bin/fastphide-bot.mjs start
 
@@ -310,12 +341,15 @@ node bin/fastphide-bot.mjs check
 fastphide-bot/
 ├── bin/
 │   └── fastphide-bot.mjs        # 统一 CLI 入口
+├── scripts/start-all.ps1         # Windows 后台启动器
+├── skills/fastphide-bot-setup/   # 新对话安装技能
 ├── personas/                    # 热发现 Markdown 角色卡目录
 │   ├── default.md
 │   ├── analyst.md
 │   └── xingmiao.md
 ├── src/
 │   ├── index.mjs                # 飞书 WSClient 主入口、消息路由与指令处理
+│   ├── setup.mjs                # 交互向导、非交互配置与可选凭据验证
 │   ├── config.mjs               # 配置合并、环境变量覆盖与原子写入
 │   ├── ai-client.mjs            # openai-compatible / custom-http / command 适配器
 │   ├── batcher.mjs              # 尾部静默合批、有界事件缓冲与持久幂等回执
@@ -333,7 +367,9 @@ fastphide-bot/
 │   └── reply-job.mjs            # 主机会话回传回复脚本
 ├── test/
 │   ├── core.test.mjs            # 核心模块离线测试
-│   └── mcp-and-admin.test.mjs   # MCP 协议、权限、控制台与 CLI 离线测试
+│   ├── mcp-and-admin.test.mjs   # MCP 协议、权限、控制台与 CLI 离线测试
+│   └── setup.test.mjs           # 向导、CLI、凭据验证与令牌离线测试
+├── AGENT_INSTALL.md             # 从克隆到飞书回传的操作手册
 ├── config.example.json          # 配置模板（可安全提交）
 ├── AGENTS.md                    # 仓库工程与安全规范
 └── package.json
@@ -355,6 +391,6 @@ fastphide-bot/
 - **开发验证**：
 
 ```bash
-npm run check   # 语法检查全部 src/ 与 bin/ 模块
-npm test        # 19 项全离线单测与集成测试（使用临时目录与模拟处理器，无真实飞书调用）
+npm run check   # 语法检查全部 src/、bin/ 和 test/ 模块
+npm test        # 全离线单测与集成测试（使用临时目录与模拟处理器，无真实飞书调用）
 ```
